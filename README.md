@@ -2,7 +2,7 @@
 
 Tesla Fleet Telemetry for Home Assistant and TeslaMate, self-hosted.
 
-This is the maintained fork of [LasseLegarth/community-teslafleet](https://github.com/LasseLegarth/community-teslafleet), which has had no commits since July 2026. It fixes the bugs reported there and many others; see [CHANGELOG.md](CHANGELOG.md). The original design and most of the code are the original author's. The MIT license and the original commit authorship are unchanged.
+This is the maintained fork of [LasseLegarth/community-teslafleet](https://github.com/LasseLegarth/community-teslafleet), which has had no commits since July 2026. It fixes the bugs reported there and others listed in [CHANGELOG.md](CHANGELOG.md). The original design and most of the code are the original author's. The MIT license and the original commit authorship are unchanged.
 
 ## What it does
 
