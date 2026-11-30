@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **`gorilla/websocket` pinned to upstream commit d67f418** for GO-2026-6278: v1.5.3 made WebSocket mask keys with a weak random generator. No tagged release has the fix yet. Masking applies only to client connections.
+
 ## 0.2.2: the add-on wizard opens from the sidebar (2026-11-23)
 
 - **Doors, windows and the lock within seconds.** Eco sent `DoorState`, `Locked` and the four windows at most every 5 minutes, and balanced and live every minute, so a door opened and closed stayed open in Home Assistant until the interval passed. Every profile now sends them when they change, at most every 5 seconds, and resends them every 10 minutes as eco did. The wizard's estimate rises more than the bill, because it assumes a value that changes at every interval. Enroll again (steps 6b and 7) to apply it.
