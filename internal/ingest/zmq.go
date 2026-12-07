@@ -11,6 +11,7 @@ package ingest
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -63,8 +64,12 @@ type Consumer struct {
 func (c *Consumer) Connected() bool { return c.connected.Load() }
 
 type vPayload struct {
-	Vin  string `json:"vin"`
-	Data []struct {
+	Vin string `json:"vin"`
+	// CreatedAt is when the car made the record (protojson Timestamp, RFC 3339);
+	// IsResend marks a record the car sent again because it was not acked.
+	CreatedAt string `json:"createdAt"`
+	IsResend  bool   `json:"isResend"`
+	Data      []struct {
 		Key   string                     `json:"key"`
 		Value map[string]json.RawMessage `json:"value"`
 	} `json:"data"`
@@ -295,12 +300,22 @@ func (c *Consumer) handleV(payload []byte) {
 		c.seenVINs[p.Vin] = true
 		c.log.Info("telemetry ingested", "vin", p.Vin)
 	}
+	// An unparsable or missing createdAt leaves created zero: arrival order.
+	created, _ := time.Parse(time.RFC3339Nano, p.CreatedAt)
+	var stale []string
 	for _, d := range p.Data {
 		if d.Key == "" {
 			continue
 		}
 		if val, ok := extractValue(d.Value); ok {
-			c.store.SetField(p.Vin, d.Key, val)
+			if !c.store.SetFieldAt(p.Vin, d.Key, val, created) {
+				if d.Key == store.FieldLocation {
+					stale = append(stale, d.Key)
+				} else {
+					stale = append(stale, fmt.Sprintf("%s=%v", d.Key, val))
+				}
+				continue
+			}
 			c.rec.Record(p.Vin, d.Key, val)
 			// Do not log raw GPS coordinates; redact the Location value.
 			if d.Key == store.FieldLocation {
@@ -309,6 +324,10 @@ func (c *Consumer) handleV(payload []byte) {
 				c.log.Debug("telemetry", "vin", p.Vin, "field", d.Key, "value", val)
 			}
 		}
+	}
+	if len(stale) > 0 {
+		c.log.Info("telemetry older than held values dropped", "vin", p.Vin,
+			"fields", stale, "created_at", p.CreatedAt, "resend", p.IsResend)
 	}
 }
 

@@ -72,11 +72,25 @@ const (
 
 // FieldValue is a decoded telemetry value plus when it arrived and how many
 // times the field has been received since startup (drive-verification counter).
+// SourceAt is when the car stamped the record (its createdAt); zero if the
+// record carried none.
 type FieldValue struct {
 	Value     any
 	UpdatedAt time.Time
+	SourceAt  time.Time
 	Count     int
 }
+
+// Ordering by the car's own timestamp has two guards against a car clock that
+// steps. maxSourceSkew: a held SourceAt more than this far ahead of the
+// gateway's clock no longer orders later readings (a clock that ran ahead and
+// was corrected). maxReorder: a reading more than this much older than the held
+// one is taken in arrival order (a clock that stepped back). The late records
+// this guards against are seconds to a few minutes old.
+const (
+	maxSourceSkew = 5 * time.Minute
+	maxReorder    = 10 * time.Minute
+)
 
 // Snapshot is an immutable copy of a vehicle's state at a point in time.
 type Snapshot struct {
@@ -292,13 +306,38 @@ func (s *Store) getOrCreate(vin string) *vehicle {
 // SetField records the latest value of a telemetry field for a vehicle. The
 // vehicle is auto-registered on first sight unless excluded by the allow-list.
 func (s *Store) SetField(vin, field string, value any) {
+	s.SetFieldAt(vin, field, value, time.Time{})
+}
+
+// SetFieldAt is SetField for a reading the car stamped at sourceAt (the
+// telemetry record's createdAt). A reading older than the one already held for
+// the field is dropped and SetFieldAt returns false. Records do not always
+// arrive in the order the car made them: while it changes networks the car can
+// hold two sockets at once, and it resends records the server did not ack. The
+// car sends Gear only when it changes, so a stale P that lands after the D was
+// never corrected and the car read parked for a whole drive (2026-10-25,
+// 2026-12-05, 2026-12-07). A zero sourceAt is taken in arrival order and keeps
+// the held SourceAt. A dropped reading still counts as received (Count) and as
+// the car streaming (LastV). It returns false only for a dropped reading.
+func (s *Store) SetFieldAt(vin, field string, value any, sourceAt time.Time) bool {
 	v := s.getOrCreate(vin)
 	if v == nil {
-		return
+		return true // excluded by the allow-list: nothing held, nothing dropped
 	}
-	now := s.now()
 	v.mu.Lock()
-	v.fields[field] = FieldValue{Value: value, UpdatedAt: now, Count: v.fields[field].Count + 1}
+	now := s.now()
+	prev := v.fields[field]
+	if isStale(sourceAt, prev.SourceAt, now) {
+		prev.Count++
+		v.fields[field] = prev
+		v.lastV = now
+		v.mu.Unlock()
+		return false
+	}
+	if sourceAt.IsZero() {
+		sourceAt = prev.SourceAt
+	}
+	v.fields[field] = FieldValue{Value: value, UpdatedAt: now, SourceAt: sourceAt, Count: prev.Count + 1}
 	if field == FieldVehicleSpeed {
 		if sp, ok := ToFloat(value); ok && sp >= movingSpeed {
 			v.movingAt = now
@@ -307,6 +346,16 @@ func (s *Store) SetField(vin, field string, value any) {
 	v.lastV = now
 	v.restored = false
 	v.mu.Unlock()
+	return true
+}
+
+// isStale reports whether a reading the car stamped at src is older than the
+// held one (stamped at held) and should be dropped. See SetFieldAt.
+func isStale(src, held, now time.Time) bool {
+	if src.IsZero() || held.IsZero() || !src.Before(held) {
+		return false
+	}
+	return !held.After(now.Add(maxSourceSkew)) && held.Sub(src) <= maxReorder
 }
 
 // SetConnectivity records the latest connectivity status (online/offline/reconnect).

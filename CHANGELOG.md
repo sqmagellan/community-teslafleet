@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **A late reading no longer replaces a newer one.** While a car changes networks it can hold two telemetry connections at once, and it resends readings the server did not acknowledge, so readings can arrive out of order. The gateway applied them in arrival order. Gear is sent only when it changes, so a late P that arrived after the D could stay for the whole drive. Each field now keeps the time the car made its reading, and an older reading is dropped and logged. Readings without a time, and car clocks that jump by more than a few minutes, fall back to arrival order.
 - **`gorilla/websocket` pinned to upstream commit d67f418** for GO-2026-6278: v1.5.3 made WebSocket mask keys with a weak random generator. No tagged release has the fix yet. Masking applies only to client connections.
 
 ## 0.2.2: the add-on wizard opens from the sidebar (2026-11-23)
