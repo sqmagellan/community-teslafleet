@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1: Gear is resent, and a resent P no longer ends a drive (2026-12-08)
+
+- **Gear is resent every minute.** The car sends Gear only when it changes. While it moves from Wi-Fi to cellular it can hold two connections for a minute, and a shift sent on the one that drops is lost, so Home Assistant showed P for a whole drive. Balanced and live now ask the car to resend Gear every 60 seconds while it is awake, so a lost shift is corrected at the next resend that arrives; eco already resent it every 4 minutes. A car that stays awake all day (Sentry Mode) sends up to 1,440 more signals a day. Enroll again (steps 6b and 7) to apply it.
+- **A resent Gear no longer ends a drive.** When Gear reads P while VehicleSpeed and Location show the car moving, the gateway reports a drive so TeslaMate records it. A P the car resent unchanged used to end that drive. The check now uses the time Gear last changed. The drive ends on a real shift to P, or once 2 minutes pass with no speed reading of 3 or more and no change in Location or Odometer. `/debug/state` shows `changed_age_s` for each field.
+- **A parked car no longer stays in a drive on unrelated readings.** When the last low-speed reading of a drive was lost, any reading that kept arriving (a cabin temperature, a resent Gear) held the car in that drive. The steady-speed check now needs Location or Odometer to change within 2 minutes.
+- **Telemetry config check after an enroll.** Each enroll leaves a car `not_synced` until it next connects. The daily check then kept reporting that in `/healthz` for up to a day after the car had synced. Once a check finds a car `not_synced`, the next one runs within the hour instead of a day later, until the car has synced.
+
 ## 0.3.0: Home Assistant entity cleanup, wizard sign-in, and reliability fixes (2026-12-07)
 
 **Breaking changes (Home Assistant entities)**
