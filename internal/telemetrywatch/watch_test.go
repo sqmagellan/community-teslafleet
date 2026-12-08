@@ -163,3 +163,36 @@ func TestRunStopsWithTheContext(t *testing.T) {
 		t.Fatal("Run did not return after cancel")
 	}
 }
+
+// A car that has not picked up its config yet is checked again soon, not a
+// day later, and the faster cadence ends once it has.
+func TestRunRechecksSoonWhileNotSynced(t *testing.T) {
+	var mu sync.Mutex
+	calls, synced := 0, false
+	w := New(func(context.Context, string) (map[string]any, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		if calls >= 3 {
+			synced = true
+		}
+		return map[string]any{"synced": synced, "config": map[string]any{}}, nil
+	}, []string{"VIN00000000000001"}, quiet)
+	w.pendingEvery = 10 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go w.Run(ctx, time.Millisecond, time.Hour)
+	deadline := time.Now().Add(2 * time.Second)
+	for w.Status() != "ok" && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if w.Status() != "ok" {
+		t.Fatalf("Status = %q, want ok once the car synced", w.Status())
+	}
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 3 {
+		t.Errorf("fetches = %d, want 3 (two not_synced sweeps, then back to the base cadence)", calls)
+	}
+}

@@ -24,6 +24,12 @@ import (
 // ExpiryWarning is how far ahead of a config's `exp` it is reported.
 const ExpiryWarning = 7 * 24 * time.Hour
 
+// PendingRecheck is how soon the next sweep runs while a car is not_synced.
+// Every enroll leaves a car not_synced until it next connects and picks up the
+// new config, which is usually within minutes of its next drive. At the daily
+// cadence /healthz kept reporting that for up to a day after the car synced.
+const PendingRecheck = time.Hour
+
 // Fetch reads one car's fleet_telemetry_config (the Fleet API's JSON body).
 type Fetch func(ctx context.Context, vin string) (map[string]any, error)
 
@@ -97,12 +103,26 @@ type Watcher struct {
 	vins  []string
 	log   *slog.Logger
 
+	pendingEvery time.Duration // the sweep interval while a car is not_synced
+
 	mu      sync.Mutex
 	verdict map[string]string // nil until the first sweep completes
 }
 
 func New(fetch Fetch, vins []string, log *slog.Logger) *Watcher {
-	return &Watcher{fetch: fetch, vins: vins, log: log}
+	return &Watcher{fetch: fetch, vins: vins, log: log, pendingEvery: PendingRecheck}
+}
+
+// pending reports whether the last complete sweep found a car not_synced.
+func (w *Watcher) pending() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, v := range w.verdict {
+		if v == "not_synced" {
+			return true
+		}
+	}
+	return false
 }
 
 // CheckOnce reads every car's config and publishes the verdicts together, so
@@ -140,7 +160,8 @@ func (w *Watcher) CheckOnce(ctx context.Context) bool {
 }
 
 // Run sweeps after first, then every `every` measured start to start, until
-// ctx ends.
+// ctx ends. While a car is not_synced it sweeps every PendingRecheck instead,
+// if that is sooner.
 func (w *Watcher) Run(ctx context.Context, first, every time.Duration) {
 	t := time.NewTimer(first)
 	defer t.Stop()
@@ -153,7 +174,11 @@ func (w *Watcher) Run(ctx context.Context, first, every time.Duration) {
 			if !w.CheckOnce(ctx) {
 				return
 			}
-			t.Reset(max(every-time.Since(start), time.Minute))
+			next := every
+			if w.pending() && w.pendingEvery < next {
+				next = w.pendingEvery
+			}
+			t.Reset(max(next-time.Since(start), min(next, time.Minute)))
 		}
 	}
 }
