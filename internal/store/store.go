@@ -124,11 +124,12 @@ type Snapshot struct {
 	// MovingAt is when VehicleSpeed last arrived at or above movingSpeed; zero
 	// if it has not since this process started. See isDriving.
 	MovingAt time.Time
-	// LastChange is when an accepted reading last changed a field's value. A
-	// value the car re-sends unchanged (resend_interval_seconds) refreshes LastV
-	// but not LastChange, so a parked car's Gear heartbeat cannot pass for a
-	// car still on the move (isDriving). Zero until a value changes after start.
-	LastChange time.Time
+	// LastMove is when an accepted reading last changed Location or Odometer.
+	// A value the car re-sends unchanged (resend_interval_seconds) refreshes
+	// LastV but not LastMove, and neither does a change to any other field, so
+	// a parked car's Gear heartbeat or cabin temperature cannot pass for a car
+	// still on the move (isDriving). Zero until one of them changes after start.
+	LastMove time.Time
 	// Restored is true while every field came from the state file and the car
 	// has sent nothing since this process started.
 	Restored bool
@@ -274,7 +275,7 @@ type vehicle struct {
 	lastV        time.Time
 	lastActivity time.Time
 	movingAt     time.Time
-	lastChange   time.Time
+	lastMove     time.Time
 	restored     bool
 }
 
@@ -354,7 +355,8 @@ func (s *Store) SetField(vin, field string, value any) {
 // never corrected and the car read parked for a whole drive (2026-10-25,
 // 2026-12-05, 2026-12-07). A zero sourceAt is taken in arrival order and keeps
 // the held SourceAt. A dropped reading still counts as received (Count) and as
-// the car streaming (LastV). It returns false only for a dropped reading.
+// ingest activity (LastActivity), but not as an accepted reading (LastV). It
+// returns false only for a dropped reading.
 func (s *Store) SetFieldAt(vin, field string, value any, sourceAt time.Time) bool {
 	v := s.getOrCreate(vin)
 	if v == nil {
@@ -386,8 +388,8 @@ func (s *Store) SetFieldAt(vin, field string, value any, sourceAt time.Time) boo
 	changedAt := now
 	if !prev.UpdatedAt.IsZero() && sameValue(field, prev.Value, value) {
 		changedAt = prev.Since()
-	} else {
-		v.lastChange = now
+	} else if field == FieldLocation || field == FieldOdometer {
+		v.lastMove = now
 	}
 	v.fields[field] = FieldValue{Value: value, UpdatedAt: now, SourceAt: sourceAt, ChangedAt: changedAt, Count: prev.Count + 1}
 	if field == FieldVehicleSpeed {
@@ -482,7 +484,7 @@ func (s *Store) Snapshot(vin string) (Snapshot, bool) {
 		LastV:        v.lastV,
 		LastActivity: v.lastActivity,
 		MovingAt:     v.movingAt,
-		LastChange:   v.lastChange,
+		LastMove:     v.lastMove,
 		Restored:     v.restored,
 	}, true
 }

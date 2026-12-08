@@ -88,11 +88,12 @@ func isDriving(s Snapshot, now time.Time) bool {
 	// longer than the hold. While the last speed is still a moving one and the
 	// car is still streaming something, it is still driving. Stopping always
 	// passes through a reading below movingSpeed, and a car that drops off the
-	// network stops refreshing LastV. Something must still be CHANGING
-	// (LastChange): a Gear P the car re-sends unchanged every 30 s while parked
-	// must not keep a drive alive whose low-speed reading was lost.
+	// network stops refreshing LastV. The car must still be getting somewhere
+	// (LastMove: Location or Odometer changed). A Gear P the car re-sends
+	// unchanged while parked, or a cabin temperature that keeps changing, must
+	// not keep a drive alive whose low-speed reading was lost.
 	sp, ok := s.Num(FieldVehicleSpeed)
-	return ok && sp >= movingSpeed && !s.LastChange.IsZero() && now.Sub(s.LastChange) <= movingHold
+	return ok && sp >= movingSpeed && !s.LastMove.IsZero() && now.Sub(s.LastMove) <= movingHold
 }
 
 func isMovingGear(g string) bool {
