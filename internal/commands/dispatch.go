@@ -139,11 +139,21 @@ func (d *Dispatcher) run(vin string, q *carQueue) {
 			d.log.Warn("command refused by limit", "vin", vin, "key", j.key, "reason", res.Reason)
 		} else {
 			res = d.handle(vin, j.key, j.payload)
-			if res.Outcome == OutcomeSent {
-				d.mu.Lock()
+			d.mu.Lock()
+			switch res.Outcome {
+			case OutcomeSent:
 				q.lastOK[j.key] = sentAt{payload: normPayload(j.payload), at: d.now()}
-				d.mu.Unlock()
+			case OutcomeRejected:
+				// Invalid/unknown payloads were never sent to Tesla; refund the
+				// hourly slot so bad MQTT messages cannot lock out real commands.
+				if w := q.perKey[j.key]; w != nil && len(w.events) > 0 {
+					w.events = w.events[:len(w.events)-1]
+					if len(w.events) == 0 {
+						delete(q.perKey, j.key)
+					}
+				}
 			}
+			d.mu.Unlock()
 		}
 		if j.done != nil {
 			j.done(res)

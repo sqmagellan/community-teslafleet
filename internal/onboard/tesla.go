@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -18,35 +20,103 @@ func itoa(n int) string { return strconv.Itoa(n) }
 // postEnroll sends a fleet_telemetry_config to the vehicle-command proxy (which signs
 // it with the partner key). tc verifies the proxy as the command relay does; it
 // used to skip verification while sending the OAuth token.
-func postEnroll(proxyURL, accessToken string, payload []byte, tc *tls.Config) error {
+func postEnroll(proxyURL, accessToken string, payload []byte, tc *tls.Config) (enrollResult, error) {
 	if tc == nil {
 		tc = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = tc
+	defer tr.CloseIdleConnections()
 	client := &http.Client{
 		Timeout:   30 * time.Second,
-		Transport: &http.Transport{TLSClientConfig: tc},
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("the command proxy answered with a redirect; not following it")
+		},
 	}
-	url := strings.TrimRight(proxyURL, "/") + "/api/1/vehicles/fleet_telemetry_config"
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(payload))
+	u := strings.TrimRight(proxyURL, "/") + "/api/1/vehicles/fleet_telemetry_config"
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Host == "" {
+		return enrollResult{}, fmt.Errorf("invalid proxy URL %q", proxyURL)
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") {
+		host := parsed.Hostname()
+		if host != "127.0.0.1" && host != "::1" && !strings.EqualFold(host, "localhost") {
+			return enrollResult{}, fmt.Errorf("refusing to send OAuth token to non-HTTPS proxy %q", proxyURL)
+		}
+	}
+	req, err := http.NewRequest(http.MethodPost, u, bytes.NewReader(payload))
 	if err != nil {
-		return err
+		return enrollResult{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return enrollResult{}, err
 	}
 	defer resp.Body.Close()
 	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(rb)))
+		return enrollResult{}, fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(rb)))
 	}
-	return nil
+	var out struct {
+		Response *enrollResult `json:"response"`
+	}
+	if err := json.Unmarshal(rb, &out); err != nil || out.Response == nil || out.Response.Updated == nil {
+		return enrollResult{Raw: strings.TrimSpace(string(rb))}, nil
+	}
+	return *out.Response, nil
 }
 
-// Tesla OAuth scopes the gateway needs (device data + commands + charging).
-const oauthScopes = "openid offline_access vehicle_device_data vehicle_cmds vehicle_charging_cmds"
+// enrollResult is Tesla's answer to a fleet_telemetry_config: how many cars
+// took it, and the skipped ones by reason (missing_key, unsupported_hardware,
+// unsupported_firmware, max_configs).
+type enrollResult struct {
+	Updated *int                `json:"updated_vehicles"`
+	Skipped map[string][]string `json:"skipped_vehicles"`
+	Raw     string              `json:"-"` // the answer, when it has neither
+}
+
+// skipped lists the skipped cars as "VIN (reason)", in a stable order.
+func (e enrollResult) skipped() []string {
+	reasons := make([]string, 0, len(e.Skipped))
+	for r := range e.Skipped {
+		reasons = append(reasons, r)
+	}
+	sort.Strings(reasons)
+	var out []string
+	for _, r := range reasons {
+		for _, vin := range e.Skipped[r] {
+			out = append(out, vin+" ("+r+")")
+		}
+	}
+	return out
+}
+
+func (e enrollResult) hasReason(reason string) bool {
+	return len(e.Skipped[reason]) > 0
+}
+
+// Tesla OAuth scopes. readScopes is what streaming needs: live data, and
+// location for the location signals the profiles enroll. commandScopes is
+// added only when the command relay uses the token too. partnerScopes is the
+// minimal scope for client_credentials partner registration so read-only apps
+// without command scopes do not fail with invalid_scope.
+const (
+	partnerScopes = "openid vehicle_device_data"
+	readScopes    = "openid offline_access vehicle_device_data vehicle_location"
+	commandScopes = "vehicle_cmds vehicle_charging_cmds"
+	oauthScopes   = readScopes + " " + commandScopes
+)
+
+// userScopes is the scope a user signs in with.
+func userScopes(commands bool) string {
+	if commands {
+		return oauthScopes
+	}
+	return readScopes
+}
 
 // teslaClient performs the onboarding API calls against Tesla's auth server and the
 // regional Fleet API. NOTE: end-to-end behaviour is only verifiable with live
@@ -83,7 +153,7 @@ func (c *teslaClient) partnerToken() (string, error) {
 		"grant_type":    {"client_credentials"},
 		"client_id":     {c.clientID},
 		"client_secret": {c.clientSecret},
-		"scope":         {oauthScopes},
+		"scope":         {partnerScopes},
 		"audience":      {c.fleetAPI},
 	}
 	return c.postToken(form)
@@ -103,29 +173,20 @@ func (c *teslaClient) registerPartner(domain string) error {
 }
 
 // authorizeURL builds the user-facing OAuth authorize URL (auth-code flow).
-//
-// Unused today: the onboarding wizard still requires a hand-pasted refresh
-// token. This and exchangeCode are the two halves of the self-service OAuth
-// authorization-code flow, so they are kept deliberately rather than deleted.
-//
-//nolint:unused // unfinished OAuth authorization-code flow, see above
-func (c *teslaClient) authorizeURL(redirectURI, state string) string {
+// The wizard's Sign in with Tesla sends the browser here; exchangeCode is the
+// other half.
+func (c *teslaClient) authorizeURL(redirectURI, state, scope string) string {
 	q := url.Values{
 		"response_type": {"code"},
 		"client_id":     {c.clientID},
 		"redirect_uri":  {redirectURI},
-		"scope":         {oauthScopes},
+		"scope":         {scope},
 		"state":         {state},
 	}
 	return c.authHost + c.authPath + "/authorize?" + q.Encode()
 }
 
 // exchangeCode swaps an auth code for tokens; returns the (rotating) refresh token.
-//
-// Unused today: the other half of the unfinished OAuth authorization-code flow.
-// See authorizeURL.
-//
-//nolint:unused // unfinished OAuth authorization-code flow, see above
 func (c *teslaClient) exchangeCode(code, redirectURI string) (string, error) {
 	form := url.Values{
 		"grant_type":    {"authorization_code"},

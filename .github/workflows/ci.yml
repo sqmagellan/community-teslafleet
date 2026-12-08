@@ -97,5 +97,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: build image
+      - name: build standalone image
         run: docker build -t community-teslafleet:ci .
+      - name: build add-on image
+        run: docker build -f ha-addon/Dockerfile -t community-teslafleet-addon:ci .

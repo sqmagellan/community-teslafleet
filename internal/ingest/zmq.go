@@ -63,21 +63,30 @@ type Consumer struct {
 // so a wedged socket looks exactly like a parked fleet.
 func (c *Consumer) Connected() bool { return c.connected.Load() }
 
+type zmqEnvelope struct {
+	Vin       string          `json:"vin"`
+	CreatedAt string          `json:"createdAt"`
+	IsResend  bool            `json:"isResend"`
+	Status    string          `json:"status"`
+	Data      json.RawMessage `json:"data"`
+}
+
+type vDatum struct {
+	Key   string                     `json:"key"`
+	Value map[string]json.RawMessage `json:"value"`
+}
+
 type vPayload struct {
-	Vin string `json:"vin"`
-	// CreatedAt is when the car made the record (protojson Timestamp, RFC 3339);
-	// IsResend marks a record the car sent again because it was not acked.
-	CreatedAt string `json:"createdAt"`
-	IsResend  bool   `json:"isResend"`
-	Data      []struct {
-		Key   string                     `json:"key"`
-		Value map[string]json.RawMessage `json:"value"`
-	} `json:"data"`
+	Vin       string   `json:"vin"`
+	CreatedAt string   `json:"createdAt"`
+	IsResend  bool     `json:"isResend"`
+	Data      []vDatum `json:"data"`
 }
 
 type connPayload struct {
-	Vin    string `json:"vin"`
-	Status string `json:"status"`
+	Vin       string `json:"vin"`
+	Status    string `json:"status"`
+	CreatedAt string `json:"createdAt"`
 }
 
 func NewConsumer(cfg config.Ingest, st *store.Store, rec *recorder.Recorder, log *slog.Logger) *Consumer {
@@ -271,17 +280,22 @@ func (c *Consumer) handle(msg zmq4.Msg) {
 	}
 	payload := msg.Frames[len(msg.Frames)-1]
 
-	var probe map[string]json.RawMessage
-	if err := json.Unmarshal(payload, &probe); err != nil {
+	var env zmqEnvelope
+	if err := json.Unmarshal(payload, &env); err != nil {
 		c.log.Warn("zmq top-level json unmarshal failed", "err", err)
 		return
 	}
-	if _, ok := probe["data"]; ok {
-		c.handleV(payload)
+	if len(env.Data) > 0 {
+		var data []vDatum
+		if err := json.Unmarshal(env.Data, &data); err != nil {
+			c.log.Warn("zmq v-payload data unmarshal failed", "err", err)
+			return
+		}
+		c.applyV(vPayload{Vin: env.Vin, CreatedAt: env.CreatedAt, IsResend: env.IsResend, Data: data})
 		return
 	}
-	if _, ok := probe["status"]; ok {
-		c.handleConnectivity(payload)
+	if env.Status != "" {
+		c.applyConnectivity(connPayload{Vin: env.Vin, Status: env.Status, CreatedAt: env.CreatedAt})
 		return
 	}
 	c.log.Debug("zmq message matched no known shape")
@@ -293,6 +307,10 @@ func (c *Consumer) handleV(payload []byte) {
 		c.log.Warn("zmq v-payload unmarshal failed", "err", err)
 		return
 	}
+	c.applyV(p)
+}
+
+func (c *Consumer) applyV(p vPayload) {
 	if p.Vin == "" {
 		return
 	}
@@ -302,6 +320,10 @@ func (c *Consumer) handleV(payload []byte) {
 	}
 	// An unparsable or missing createdAt leaves created zero: arrival order.
 	created, _ := time.Parse(time.RFC3339Nano, p.CreatedAt)
+	if !created.IsZero() && created.After(c.store.Now().Add(store.MaxSourceSkew)) {
+		c.log.Warn("telemetry timestamp ahead of clock; applying in arrival order",
+			"vin", p.Vin, "created_at", p.CreatedAt, "skew", created.Sub(c.store.Now()).Round(time.Second))
+	}
 	var stale []string
 	for _, d := range p.Data {
 		if d.Key == "" {
@@ -341,6 +363,10 @@ func (c *Consumer) handleConnectivity(payload []byte) {
 		c.log.Warn("zmq connectivity unmarshal failed", "err", err)
 		return
 	}
+	c.applyConnectivity(p)
+}
+
+func (c *Consumer) applyConnectivity(p connPayload) {
 	if p.Vin == "" {
 		return
 	}
@@ -353,7 +379,8 @@ func (c *Consumer) handleConnectivity(payload []byte) {
 	default:
 		status = strings.ToLower(p.Status)
 	}
-	c.store.SetConnectivity(p.Vin, status)
+	created, _ := time.Parse(time.RFC3339Nano, p.CreatedAt)
+	c.store.SetConnectivityAt(p.Vin, status, created)
 	c.log.Info("connectivity", "vin", p.Vin, "status", status)
 }
 

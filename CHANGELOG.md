@@ -1,9 +1,35 @@
 # Changelog
 
-## Unreleased
+## 0.3.0: Home Assistant entity cleanup, wizard sign-in, and reliability fixes (2026-12-07)
 
-- **A late reading no longer replaces a newer one.** While a car changes networks it can hold two telemetry connections at once, and it resends readings the server did not acknowledge, so readings can arrive out of order. The gateway applied them in arrival order. Gear is sent only when it changes, so a late P that arrived after the D could stay for the whole drive. Each field now keeps the time the car made its reading, and an older reading is dropped and logged. Readings without a time, and car clocks that jump by more than a few minutes, fall back to arrival order.
-- **`gorilla/websocket` pinned to upstream commit d67f418** for GO-2026-6278: v1.5.3 made WebSocket mask keys with a weak random generator. No tagged release has the fix yet. Masking applies only to client connections.
+**Breaking changes (Home Assistant entities)**
+- **Clean entity IDs and retired duplicates.** Curated and generic telemetry entities now use snake_case keys (`binary_sensor.<car>_driver_seat` instead of `driver_present`, `binary_sensor.<car>_lock` instead of `locked`, `binary_sensor.<car>_sentry_mode` instead of `sentry`, `binary_sensor.<car>_charge_cable` instead of `plugged_in`). Generic entities drop the `raw_` prefix from their discovery topics and unique IDs, switch to snake_case keys, and strip trailing `Mph`/`Miles` unit tokens where present (directional suffixes like `_f` stay). Home Assistant treats renamed entities as new entities without old history. Update automations and dashboards that reference the old IDs:
+  - `binary_sensor.<car>_locked` -> `binary_sensor.<car>_lock`
+  - `binary_sensor.<car>_sentry` -> `binary_sensor.<car>_sentry_mode`
+  - `binary_sensor.<car>_plugged_in` -> `binary_sensor.<car>_charge_cable` (if you also run another Tesla integration, HA may suffix a collision as `_charge_cable_2`)
+  - `binary_sensor.<car>_driver_present` -> `binary_sensor.<car>_driver_seat`
+  - `sensor.<car>_sentry_mode` -> `sensor.<car>_sentry_mode_state` (disabled by default; `binary_sensor.<car>_sentry_mode` replaces it for on/off checks)
+  - `binary_sensor.<car>_charging` and `binary_sensor.<car>_at_home` removed (`sensor.<car>_charging_state` and `device_tracker.<car>_location` cover them)
+  - `binary_sensor.<car>_online` is kept.
+  - On first start, the gateway clears retained discovery topics for the retired IDs once and writes a marker file in the data directory so stale entities drop out cleanly.
+
+**Onboarding wizard**
+- **Sign in with Tesla.** Set `onboard.redirect_uri` (`TGW_ONBOARD_REDIRECT_URI` or the add-on `redirect_uri` option) to a redirect URI registered in your Tesla app to run the OAuth authorization-code flow from step 5. The page at that URI need not exist; paste the redirected URL back into the wizard. It requests `vehicle_location` for location signals and requests command scopes only when commands are enabled. Pasting a refresh token still works.
+- **Separate telemetry hostname.** Step 6b now has a telemetry hostname field that defaults to the partner domain, for setups where the public key goes through a tunnel while the car connects directly to a second host under the same root domain.
+- **Enrollment response reporting.** Step 7 and `/admin/enroll` now parse Tesla's `updated_vehicles` and `skipped_vehicles` response and list any skipped VINs and reasons (`missing_key`, `max_configs`, `unsupported_firmware`).
+- **Wizard hardening.** `X-Ingress-Path` is trusted only from the Home Assistant Supervisor ingress proxy (`172.30.32.2`) and validated as a single-slash path. Step 1 validates domain and Fleet API URL before saving, and step 6b validates bare hostnames.
+
+**Telemetry and MQTT**
+- **Out-of-order and future-clock protection.** Each field tracks the vehicle timestamp so late readings from a network handoff do not overwrite newer ones. Readings stamped more than 30 seconds in the future drop their source timestamp and fall back to arrival order (fleet-telemetry #386), and restored snapshots drop future timestamps on load.
+- **Shift state parsing.** Rejects `ShiftStateInvalid`, `ShiftStateUnknown`, and `ShiftStateSNA` instead of misreading them as `D`, and handles numeric protobuf enum values (`2=P, 3=R, 4=N, 5=D`).
+- **MQTT efficiency and accuracy.** State and tracker publishes are deduplicated in memory with a 60-second QoS-0 refresh, cutting idle broker traffic. `OnConnectHandler` runs asynchronously with a publish timeout so reconnect storms cannot stall the Paho callback thread. `WindowStateInvalid` reports unknown instead of open, `charger_power` zeros when not charging, unknown `climate_on` no longer carries forward a stale on state, and `destination`/`origin` trackers clear their retained payloads when cleared.
+- **TeslaMate mapping.** Added `IdealBatteryRange`, `ChargeCurrentRequest`, `ChargeCurrentRequestMax`, and `ChargerPhases` mapping; unified `DrivePower` between REST and WSS so residual DC power while parked no longer appears as charging power; bounded WebSocket read size and write deadlines.
+- **Store persistence.** Periodic snapshot saves skip disk writes when state has not changed since the last save. State snapshots and recordings are written `0600`.
+
+**Commands and health**
+- **Command relay fixes.** An HTTP 401 from the proxy invalidates the cached access token and refreshes once immediately instead of failing until expiry. Rejected commands no longer consume the hourly rate-limit bucket. Proxy TLS now clones `http.DefaultTransport` so timeouts and HTTP/2 stay enabled.
+- **Health and config.** `/healthz` follows derived state (so `report_asleep_when_idle` does not trip false 503 stalls), prints only the 4-character VIN tail in stall reasons, and runs the daily telemetry-config check even when the local Fleet API listener is disabled. Added `TGW_STREAM_PROXY_PORT` env override, graceful HTTP shutdown on SIGTERM, and pipe-safe embedded subprocess logging.
+- **Dependencies and CI.** `gorilla/websocket` pinned to commit `d67f418` for GO-2026-6278. Release workflow now runs `golangci-lint` and `govulncheck` before building images.
 
 ## 0.2.2: the add-on wizard opens from the sidebar (2026-11-23)
 

@@ -83,3 +83,76 @@ func TestOlderRecordDoesNotOverwriteNewer(t *testing.T) {
 		t.Error("a held timestamp far ahead of the gateway clock still ordered readings")
 	}
 }
+
+// TestFutureWakeTimestampDoesNotPoisonSourceAt guards fleet-telemetry#386:
+// a waking car can stamp its initial record 30s to 5m in the future before NTP
+// syncs. Storing that future timestamp would drop real Gear=D updates right
+// after wake, and a +10m spike would become active once the gateway clock
+// caught up into the skew window.
+func TestFutureWakeTimestampDoesNotPoisonSourceAt(t *testing.T) {
+	st := store.New("VIN1")
+	now := time.Date(2026, 12, 7, 19, 0, 0, 0, time.UTC)
+	st.SetClock(func() time.Time { return now })
+	c := &Consumer{store: st, log: slog.New(slog.NewTextHandler(io.Discard, nil)), seenVINs: map[string]bool{}}
+
+	// +43s wake spike (exact fleet-telemetry#386 example).
+	c.handleV([]byte(`{"vin":"VIN1","createdAt":"2026-12-07T19:00:43Z","data":[{"key":"Gear","value":{"shiftStateValue":"ShiftStateP"}}]}`))
+	now = now.Add(3 * time.Second)
+	c.handleV([]byte(`{"vin":"VIN1","createdAt":"2026-12-07T19:00:03Z","data":[{"key":"Gear","value":{"shiftStateValue":"ShiftStateD"}}]}`))
+	if snap, _ := st.Snapshot("VIN1"); store.GearString(snap.Fields[store.FieldGear].Value) != "D" {
+		t.Fatal("+43s wake timestamp poisoned SourceAt and dropped Gear=D")
+	}
+
+	// +10m wake spike, then clock advances 9m40s so +10m would enter the 30s window.
+	c.handleV([]byte(`{"vin":"VIN1","createdAt":"2026-12-07T19:10:03Z","data":[{"key":"Gear","value":{"shiftStateValue":"ShiftStateP"}}]}`))
+	now = now.Add(9*time.Minute + 40*time.Second)
+	c.handleV([]byte(`{"vin":"VIN1","createdAt":"2026-12-07T19:09:43Z","data":[{"key":"Gear","value":{"shiftStateValue":"ShiftStateD"}}]}`))
+	if snap, _ := st.Snapshot("VIN1"); store.GearString(snap.Fields[store.FieldGear].Value) != "D" {
+		t.Fatal("+10m wake timestamp survived as a dormant time-bomb and dropped Gear=D")
+	}
+}
+
+// TestStaleDropKeepsLastIngestWithoutAdvancingLastV checks that a dropped
+// stale packet keeps ingest liveness fresh without faking a newer observation
+// timestamp.
+func TestStaleDropKeepsLastIngestWithoutAdvancingLastV(t *testing.T) {
+	st := store.New("VIN1")
+	t0 := time.Date(2026, 12, 7, 19, 0, 0, 0, time.UTC)
+	now := t0
+	st.SetClock(func() time.Time { return now })
+	c := &Consumer{store: st, log: slog.New(slog.NewTextHandler(io.Discard, nil)), seenVINs: map[string]bool{}}
+
+	c.handleV([]byte(`{"vin":"VIN1","createdAt":"2026-12-07T18:59:59Z","data":[{"key":"Gear","value":{"shiftStateValue":"ShiftStateD"}}]}`))
+	t1 := t0.Add(20 * time.Second)
+	now = t1
+	c.handleV([]byte(`{"vin":"VIN1","createdAt":"2026-12-07T18:59:50Z","isResend":true,"data":[{"key":"Gear","value":{"shiftStateValue":"ShiftStateP"}}]}`))
+
+	snap, _ := st.Snapshot("VIN1")
+	if !snap.LastV.Equal(t0) {
+		t.Errorf("LastV advanced to %v on a dropped stale record, want %v", snap.LastV, t0)
+	}
+	if !st.LastIngest().Equal(t1) {
+		t.Errorf("LastIngest = %v, want %v so /healthz sees live ingest", st.LastIngest(), t1)
+	}
+}
+
+func TestStaleDisconnectIgnoredAfterNewerTelemetry(t *testing.T) {
+	st := store.New("VIN1")
+	now := time.Date(2026, 12, 7, 19, 0, 10, 0, time.UTC)
+	st.SetClock(func() time.Time { return now })
+	c := &Consumer{store: st, log: slog.New(slog.NewTextHandler(io.Discard, nil)), seenVINs: map[string]bool{}}
+
+	c.handleConnectivity([]byte(`{"vin":"VIN1","status":"CONNECTED","createdAt":"2026-12-07T19:00:08Z"}`))
+	c.handleV([]byte(`{"vin":"VIN1","createdAt":"2026-12-07T19:00:09Z","data":[{"key":"Soc","value":{"doubleValue":70}}]}`))
+	c.handleConnectivity([]byte(`{"vin":"VIN1","status":"DISCONNECTED","createdAt":"2026-12-07T19:00:05Z"}`))
+	if snap, _ := st.Snapshot("VIN1"); snap.Connectivity != "online" {
+		t.Errorf("connectivity = %q, want online (stale DISCONNECTED should be ignored)", snap.Connectivity)
+	}
+	// Converse case: a real disconnect whose vehicle timestamp is AFTER the last
+	// telemetry's vehicle timestamp (even though earlier than gateway receipt time
+	// 19:00:10Z) MUST flip the car offline.
+	c.handleConnectivity([]byte(`{"vin":"VIN1","status":"DISCONNECTED","createdAt":"2026-12-07T19:00:09.500Z"}`))
+	if snap, _ := st.Snapshot("VIN1"); snap.Connectivity != "offline" {
+		t.Errorf("connectivity = %q, want offline when disconnect sourceAt > telemetry sourceAt", snap.Connectivity)
+	}
+}

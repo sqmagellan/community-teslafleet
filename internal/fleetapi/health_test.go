@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -105,6 +106,31 @@ func TestHealthzOnlineButStale(t *testing.T) {
 	}
 	if h.LastIngestAgeS != 1200 {
 		t.Errorf("last_ingest_age_s = %d, want 1200", h.LastIngestAgeS)
+	}
+	if strings.Contains(h.Reason, testVIN) {
+		t.Errorf("healthz reason leaked full VIN: %q", h.Reason)
+	}
+	if !strings.Contains(h.Reason, "1234") {
+		t.Errorf("healthz reason missing VIN tail: %q", h.Reason)
+	}
+}
+
+// With report_asleep_when_idle on (e.g. Sentry keeping the modem online), an
+// idle car derives as asleep and should not trip a 503 degraded probe.
+func TestHealthzReportAsleepWhenIdleNotStale(t *testing.T) {
+	srv, st, advance := healthFixture(t, 660)
+	srv.cfg.State.ReportAsleepWhenIdle = true
+	srv.SetIngestHealth(fakeIngest{up: true})
+	st.SetConnectivity(testVIN, "online")
+	st.SetField(testVIN, store.FieldSoc, float64(61))
+	advance(20 * time.Minute)
+
+	code, h := getHealth(t, srv)
+	if code != http.StatusOK {
+		t.Errorf("status = %d, want 200 (reason: %s)", code, h.Reason)
+	}
+	if h.VehiclesOnline != 0 || h.VehiclesStale != 0 {
+		t.Errorf("online=%d stale=%d, want 0/0", h.VehiclesOnline, h.VehiclesStale)
 	}
 }
 

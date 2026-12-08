@@ -249,3 +249,16 @@ func TestRedactAndMergeSecrets(t *testing.T) {
 		t.Errorf("MergeSecrets clobbered a real change: %q", incoming2.HA.Password)
 	}
 }
+
+func TestApplyEnv_OnboardRedirectURIAndProxyPort(t *testing.T) {
+	t.Setenv("TGW_ONBOARD_REDIRECT_URI", "https://keys.example.com/oauth/callback")
+	t.Setenv("TGW_STREAM_PROXY_PORT", "4443")
+	c := Defaults()
+	applyEnv(&c)
+	if c.Onboard.RedirectURI != "https://keys.example.com/oauth/callback" {
+		t.Errorf("Onboard.RedirectURI = %q", c.Onboard.RedirectURI)
+	}
+	if c.Stream.ProxyPort != 4443 {
+		t.Errorf("Stream.ProxyPort = %d, want 4443", c.Stream.ProxyPort)
+	}
+}

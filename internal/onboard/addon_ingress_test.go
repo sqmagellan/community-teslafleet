@@ -83,3 +83,35 @@ func TestAddon_IPv4MappedProxyAddress(t *testing.T) {
 		t.Fatalf("GET / from the IPv4-mapped proxy address = %d, want 200", code)
 	}
 }
+
+func TestAddon_IngressPathTrustedOnlyFromIngressProxy(t *testing.T) {
+	s := ingressServer(t, true)
+	// Untrusted loopback peer sending X-Ingress-Path must not poison rendered form actions.
+	rr := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.RemoteAddr = "127.0.0.1:40000"
+	r.Header.Set("X-Ingress-Path", "https://evil.example")
+	s.Handler().ServeHTTP(rr, r)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("loopback GET = %d, want 200", rr.Code)
+	}
+	if got := s.ingressBase(r); got != "" {
+		t.Errorf("ingressBase from loopback = %q, want empty", got)
+	}
+
+	// Even from the ingress proxy, malformed paths (scheme or //) are ignored.
+	for _, bad := range []string{"//evil.example", "https://evil.example/x", "relative"} {
+		r2 := httptest.NewRequest(http.MethodGet, "/", nil)
+		r2.RemoteAddr = "172.30.32.2:40000"
+		r2.Header.Set("X-Ingress-Path", bad)
+		if got := s.ingressBase(r2); got != "" {
+			t.Errorf("ingressBase(%q) = %q, want empty", bad, got)
+		}
+	}
+	rOK := httptest.NewRequest(http.MethodGet, "/", nil)
+	rOK.RemoteAddr = "172.30.32.2:40000"
+	rOK.Header.Set("X-Ingress-Path", "/api/hassio_ingress/abc/")
+	if got := s.ingressBase(rOK); got != "/api/hassio_ingress/abc" {
+		t.Errorf("ingressBase(valid) = %q, want /api/hassio_ingress/abc", got)
+	}
+}

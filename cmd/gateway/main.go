@@ -245,23 +245,25 @@ func main() {
 	}
 
 	// Onboarding wizard (optional) — its own listener, off the auth-less Fleet API port.
+	var osrv, wksrv *http.Server
 	if cfg.Onboard.Enabled {
 		obOpts := onboard.Options{
-			DataDir:      cfg.Onboard.DataDir,
-			Password:     cfg.Onboard.Password,
-			Ingress:      os.Getenv("SUPERVISOR_TOKEN") != "", // HA add-on: served through ingress
-			AuthHost:     cfg.Commands.AuthHost,
-			AuthPath:     cfg.Commands.AuthPath,
-			FleetAPI:     cfg.Commands.FleetAPIURL,
-			ClientID:     cfg.Commands.ClientID,
-			ClientSecret: cfg.Commands.ClientSecret,
-			ProxyURL:     cfg.Commands.ProxyURL,
-			EnrollFile:   cfg.Commands.EnrollFile,
-			TokenCache:   cfg.Commands.TokenCache,
-			CAFile:       cfg.Onboard.CAFile,
-			ProxyTLS:     onboardProxyTLS(cfg.Commands, log),
-			VINs:         vins,
-
+			DataDir:        cfg.Onboard.DataDir,
+			Password:       cfg.Onboard.Password,
+			Ingress:        os.Getenv("SUPERVISOR_TOKEN") != "", // HA add-on: served through ingress
+			AuthHost:       cfg.Commands.AuthHost,
+			AuthPath:       cfg.Commands.AuthPath,
+			FleetAPI:       cfg.Commands.FleetAPIURL,
+			ClientID:       cfg.Commands.ClientID,
+			ClientSecret:   cfg.Commands.ClientSecret,
+			RedirectURI:    cfg.Onboard.RedirectURI,
+			Commands:       cfg.Commands.Enabled,
+			ProxyURL:       cfg.Commands.ProxyURL,
+			EnrollFile:     cfg.Commands.EnrollFile,
+			TokenCache:     cfg.Commands.TokenCache,
+			CAFile:         cfg.Onboard.CAFile,
+			ProxyTLS:       onboardProxyTLS(cfg.Commands, log),
+			VINs:           vins,
 			DefaultProfile: cfg.Onboard.DefaultProfile,
 		}
 		if obOpts.CAFile == "" {
@@ -276,7 +278,7 @@ func main() {
 		if ob, err := onboard.NewServer(obOpts, log); err != nil {
 			log.Error("onboard init failed", "err", err)
 		} else {
-			osrv := &http.Server{Addr: cfg.Onboard.Listen, Handler: ob.Handler(), ReadHeaderTimeout: 10 * time.Second}
+			osrv = &http.Server{Addr: cfg.Onboard.Listen, Handler: ob.Handler(), ReadHeaderTimeout: 10 * time.Second}
 			go func() {
 				log.Info("onboarding wizard listening", "addr", cfg.Onboard.Listen)
 				if err := osrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -286,7 +288,7 @@ func main() {
 			// Unauthenticated public endpoint serving the partner public key, so the
 			// user can route their domain's /.well-known here (Tesla fetches it).
 			if cfg.Onboard.WellKnownListen != "" {
-				wksrv := &http.Server{Addr: cfg.Onboard.WellKnownListen, Handler: ob.WellKnownHandler(), ReadHeaderTimeout: 10 * time.Second}
+				wksrv = &http.Server{Addr: cfg.Onboard.WellKnownListen, Handler: ob.WellKnownHandler(), ReadHeaderTimeout: 10 * time.Second}
 				go func() {
 					log.Info("well-known public-key endpoint listening", "addr", cfg.Onboard.WellKnownListen, "path", onboard.WellKnownPath)
 					if err := wksrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -308,18 +310,21 @@ func main() {
 		}
 	}
 
+	// Daily telemetry-config check runs whenever relay + FleetAPIURL are set,
+	// even in the default HA-only profile where FleetAPI.Enabled is false.
+	var tcfgWatch *telemetrywatch.Watcher
+	if relay != nil && cfg.Commands.FleetAPIURL != "" && cfg.Commands.TelemetryConfigCheckHours > 0 && len(vins) > 0 {
+		tcfgWatch = telemetrywatch.New(relay.TelemetryConfigContext, vins, log)
+		go tcfgWatch.Run(ctx, 2*time.Minute, time.Duration(cfg.Commands.TelemetryConfigCheckHours)*time.Hour)
+	}
+
 	// Fleet API emulator + legacy WSS streaming (both TeslaMate-facing, same port).
 	var srv *http.Server
 	if cfg.FleetAPI.Enabled {
 		api := fleetapi.NewServer(st, &cfg, tmpls, relay, cfg.Commands.EnrollFile, log)
 		api.SetIngestHealth(consumer) // /healthz reports the real ingest link
-		if relay != nil && cfg.Commands.FleetAPIURL != "" && cfg.Commands.TelemetryConfigCheckHours > 0 && len(vins) > 0 {
-			// Tesla deletes a car's telemetry config at the billing limit, and a
-			// config expires; both look like a sleeping car from here. Only the
-			// configured cars are checked: auto-discovered ones have no entry.
-			w := telemetrywatch.New(relay.TelemetryConfigContext, vins, log)
-			go w.Run(ctx, 2*time.Minute, time.Duration(cfg.Commands.TelemetryConfigCheckHours)*time.Hour)
-			api.SetTelemetryConfigStatus(w)
+		if tcfgWatch != nil {
+			api.SetTelemetryConfigStatus(tcfgWatch)
 		}
 		router := api.Routes()
 		wssSrv := wss.NewServer(st, &cfg, log)
@@ -344,11 +349,19 @@ func main() {
 
 	<-ctx.Done()
 	log.Info("shutting down")
-	if srv != nil {
-		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(sctx)
+	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer scancel()
+	var shutWG sync.WaitGroup
+	for _, s := range []*http.Server{srv, osrv, wksrv} {
+		if s != nil {
+			shutWG.Add(1)
+			go func(s *http.Server) {
+				defer shutWG.Done()
+				_ = s.Shutdown(sctx)
+			}(s)
+		}
 	}
+	shutWG.Wait()
 	if sup != nil {
 		log.Info("waiting for supervised processes to stop")
 		sup.Wait()

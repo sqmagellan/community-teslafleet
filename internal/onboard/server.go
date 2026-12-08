@@ -1,9 +1,11 @@
 package onboard
 
 import (
+	"crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -12,12 +14,14 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/LasseLegarth/community-teslafleet/internal/enroll"
 )
@@ -43,6 +47,13 @@ type Options struct {
 	// ClientSecret is the config's secret (TGW_TESLA_CLIENT_SECRET or its _FILE
 	// form), used when none was saved in the wizard, so it never has to be typed in.
 	ClientSecret string
+	// RedirectURI is the redirect URI registered in the Tesla app. With it the
+	// wizard offers Sign in with Tesla: Tesla sends the browser there after
+	// login, and the operator pastes that address back. The page need not exist.
+	RedirectURI string
+	// Commands is true when the command relay runs, so a sign-in also asks for
+	// the command scopes. Read-only, the token never holds them.
+	Commands bool
 	// VINs are the cars the gateway is configured for. Step 7 enrolls those of
 	// them that are on the account; with none configured, every listed car.
 	VINs []string
@@ -86,7 +97,17 @@ type State struct {
 	LastProbe   *ProbeResult   `json:"last_probe,omitempty"`
 	Profile     string         `json:"profile"`
 	Port        int            `json:"port"`
+	Hostname    string         `json:"hostname,omitempty"`
 	Notice      string         `json:"-"` // transient one-shot message
+}
+
+// telemetryHostname is the host the car is told to stream to: State.Hostname,
+// set in step 6b, else the partner domain.
+func (st State) telemetryHostname() string {
+	if st.Hostname != "" {
+		return st.Hostname
+	}
+	return st.Domain
 }
 
 type Store struct {
@@ -156,6 +177,9 @@ func (s *Store) saveSecret(v string) error    { return atomicWrite(s.secretPath(
 // fixed name let two concurrent saves write into one file, and the second
 // writer's open descriptor kept changing the file after the first renamed it.
 func atomicWrite(path string, b []byte, mode os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
 	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
@@ -192,7 +216,24 @@ type Server struct {
 	log     *slog.Logger
 	tmpl    *template.Template
 	tokenMu sync.Mutex // serializes refresh-and-persist against itself
+
+	signInMu  sync.Mutex
+	signIn    *pendingSignIn // the sign-in started last, until finished
+	signInGen uint64         // incremented on every sign-in start or token paste
+	now       func() time.Time
 }
+
+// pendingSignIn is a Sign in with Tesla in progress: the state sent to Tesla,
+// which the pasted address must carry back, and when it was sent.
+type pendingSignIn struct {
+	state string
+	at    time.Time
+	gen   uint64
+}
+
+// signInTTL bounds how long a started sign-in can be finished. Tesla's
+// authorization code expires within minutes anyway.
+const signInTTL = 10 * time.Minute
 
 func NewServer(opts Options, log *slog.Logger) (*Server, error) {
 	store, err := newStore(opts.DataDir)
@@ -206,7 +247,7 @@ func NewServer(opts Options, log *slog.Logger) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Server{store: store, opts: opts, log: log, tmpl: tmpl}, nil
+	return &Server{store: store, opts: opts, log: log, tmpl: tmpl, now: time.Now}, nil
 }
 
 // client builds a Tesla API client from config + the wizard's stored creds.
@@ -253,6 +294,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /probe", s.probe)
 	mux.HandleFunc("POST /register-partner", s.registerPartner)
 	mux.HandleFunc("POST /token", s.pasteToken)
+	mux.HandleFunc("POST /signin", s.startSignIn)
+	mux.HandleFunc("POST /signin/finish", s.finishSignIn)
 	mux.HandleFunc("POST /vehicles", s.listVehicles)
 	mux.HandleFunc("POST /enrollment", s.saveEnrollment)
 	mux.HandleFunc("POST /enroll", s.enroll)
@@ -352,13 +395,76 @@ func (s *Server) login(next http.Handler) http.Handler {
 }
 
 type view struct {
-	Base       string
-	State      State
-	PairingURL string
-	Profile    string // saved profile, else the default
-	Profiles   []string
-	Estimate   enroll.Estimate
-	Enrolling  []teslaVehicle // the cars step 7 enrolls
+	Base        string
+	State       State
+	PairingURL  string
+	Profile     string // saved profile, else the default
+	Profiles    []string
+	Estimate    enroll.Estimate
+	Enrolling   []teslaVehicle // the cars step 7 enrolls
+	RedirectURI string
+	Scopes      string
+	Commands    bool
+}
+
+// ingressBase returns the HA ingress path prefix ONLY when the wizard is
+// running in add-on ingress mode and the immediate peer is the Supervisor's
+// ingress proxy (172.30.32.2), and only if the header is a clean single-slash
+// path. Trusting X-Ingress-Path unconditionally enables open redirects and
+// form-action hijacking.
+func (s *Server) ingressBase(r *http.Request) string {
+	if !s.opts.Ingress {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return ""
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.Equal(ingressProxy) {
+		return ""
+	}
+	base := r.Header.Get("X-Ingress-Path")
+	if base == "" || !strings.HasPrefix(base, "/") || strings.HasPrefix(base, "//") {
+		return ""
+	}
+	for i := 0; i < len(base); i++ {
+		if base[i] <= 0x20 || base[i] == 0x7f || base[i] == '\\' || base[i] == '?' || base[i] == '#' {
+			return ""
+		}
+	}
+	if strings.Contains(base, "..") {
+		return ""
+	}
+	return strings.TrimRight(base, "/")
+}
+
+// validHost checks a bare hostname (no scheme, path, port, or whitespace).
+func validHost(h string) bool {
+	if h == "" || strings.Contains(h, "://") || strings.ContainsAny(h, "/?#\\@ \t\r\n") {
+		return false
+	}
+	if _, _, err := net.SplitHostPort(h); err == nil {
+		return false // port not allowed in telemetry hostname
+	}
+	return !strings.Contains(h, ":")
+}
+
+// validDomain checks a partner domain (bare hostname, no scheme/port/path/fragment).
+func validDomain(d string) bool {
+	return validHost(d)
+}
+
+// validFleetAPI checks an HTTPS Fleet API base URL (empty is allowed to clear).
+func validFleetAPI(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, "https")
 }
 
 func (s *Server) render(w http.ResponseWriter, r *http.Request, notice string) {
@@ -368,7 +474,14 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, notice string) {
 	st.HasKeys = s.store.keysPresent()
 	s.store.mu.Unlock()
 	st.SecretSet = st.SecretSet || s.opts.ClientSecret != ""
-	v := view{Base: r.Header.Get("X-Ingress-Path"), State: st, Profiles: enroll.Profiles}
+	v := view{
+		Base:        s.ingressBase(r),
+		State:       st,
+		Profiles:    enroll.Profiles,
+		RedirectURI: s.opts.RedirectURI,
+		Scopes:      userScopes(s.opts.Commands),
+		Commands:    s.opts.Commands,
+	}
 	if st.Domain != "" {
 		v.PairingURL = pairingURL(st.Domain)
 	}
@@ -380,7 +493,7 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, notice string) {
 		prof = "balanced"
 	}
 	v.Profile = prof
-	v.Estimate = enroll.EstimateCost(enroll.Generate(prof, st.Domain, st.Port))
+	v.Estimate = enroll.EstimateCost(enroll.Generate(prof, st.telemetryHostname(), st.Port))
 	v.Enrolling = s.enrolling(st.Vehicles)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := s.tmpl.ExecuteTemplate(w, "index.html", v); err != nil {
@@ -391,22 +504,39 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, notice string) {
 func (s *Server) page(w http.ResponseWriter, r *http.Request) { s.render(w, r, "") }
 
 func (s *Server) home(w http.ResponseWriter, r *http.Request) {
-	http.Redirect(w, r, r.Header.Get("X-Ingress-Path")+"/", http.StatusSeeOther)
+	http.Redirect(w, r, s.ingressBase(r)+"/", http.StatusSeeOther)
 }
 
 func (s *Server) saveDomain(w http.ResponseWriter, r *http.Request) {
+	domain := strings.TrimSpace(r.FormValue("domain"))
+	if domain != "" && !validDomain(domain) {
+		s.render(w, r, "✗ Domain must be a bare host name (optionally host:port), with no https:// or path.")
+		return
+	}
+	fleetAPI := strings.TrimRight(strings.TrimSpace(r.FormValue("fleet_api")), "/")
+	if !validFleetAPI(fleetAPI) {
+		s.render(w, r, "✗ Fleet API URL must start with https://.")
+		return
+	}
 	s.store.mu.Lock()
-	s.store.st.Domain = strings.TrimSpace(r.FormValue("domain"))
+	s.store.st.Domain = domain
 	s.store.st.ClientID = strings.TrimSpace(r.FormValue("client_id"))
 	// The field is prefilled, so an empty value means the user cleared it and
 	// wants the config fallback back.
-	s.store.st.FleetAPI = strings.TrimRight(strings.TrimSpace(r.FormValue("fleet_api")), "/")
+	s.store.st.FleetAPI = fleetAPI
 	if sec := strings.TrimSpace(r.FormValue("client_secret")); sec != "" {
-		if err := s.store.saveSecret(sec); err == nil {
-			s.store.st.SecretSet = true
+		if err := s.store.saveSecret(sec); err != nil {
+			s.store.mu.Unlock()
+			s.render(w, r, "✗ Could not save client secret: "+err.Error())
+			return
 		}
+		s.store.st.SecretSet = true
 	}
-	_ = s.store.saveState()
+	if err := s.store.saveState(); err != nil {
+		s.store.mu.Unlock()
+		s.render(w, r, "✗ Could not save state: "+err.Error())
+		return
+	}
 	s.store.mu.Unlock()
 	s.home(w, r)
 }
@@ -482,7 +612,14 @@ func (s *Server) pasteToken(w http.ResponseWriter, r *http.Request) {
 		s.render(w, r, "✗ Paste a refresh token.")
 		return
 	}
-	if err := s.saveRefreshToken(tok); err != nil {
+	// Hold signInMu across both the generation bump and token commit so an
+	// in-flight OAuth code exchange cannot race and overwrite this paste.
+	s.signInMu.Lock()
+	s.signInGen++
+	s.signIn = nil
+	err := s.saveRefreshToken(tok)
+	s.signInMu.Unlock()
+	if err != nil {
 		s.render(w, r, "✗ Could not save the refresh token: "+err.Error())
 		return
 	}
@@ -493,6 +630,101 @@ func (s *Server) pasteToken(w http.ResponseWriter, r *http.Request) {
 	msg := "✓ Refresh token saved. Restart the gateway to use it for commands."
 	if s.opts.Tokens != nil {
 		msg = "✓ Refresh token saved and in use. No restart needed."
+	}
+	s.render(w, r, msg)
+}
+
+// startSignIn sends the browser to Tesla's login with a fresh state. Only the
+// latest sign-in can be finished.
+func (s *Server) startSignIn(w http.ResponseWriter, r *http.Request) {
+	if s.opts.RedirectURI == "" {
+		s.render(w, r, "✗ Sign in with Tesla needs onboard.redirect_uri, the redirect URI registered in the Tesla app.")
+		return
+	}
+	s.store.mu.Lock()
+	clientID := s.store.st.ClientID
+	s.store.mu.Unlock()
+	if clientID == "" || s.clientSecret() == "" || s.fleetAPI() == "" {
+		s.render(w, r, "✗ Need client_id, client_secret and a Fleet API URL first.")
+		return
+	}
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		s.render(w, r, "✗ Could not start the sign-in: "+err.Error())
+		return
+	}
+	state := hex.EncodeToString(b)
+	s.signInMu.Lock()
+	s.signInGen++
+	s.signIn = &pendingSignIn{state: state, at: s.now(), gen: s.signInGen}
+	s.signInMu.Unlock()
+	http.Redirect(w, r, s.client().authorizeURL(s.opts.RedirectURI, state, userScopes(s.opts.Commands)),
+		http.StatusSeeOther)
+}
+
+// finishSignIn takes the address Tesla redirected the browser to, checks it
+// carries the pending sign-in's state, and exchanges its code for a refresh
+// token. A state mismatch or expiry spends the pending sign-in; pasting some
+// other address does not.
+func (s *Server) finishSignIn(w http.ResponseWriter, r *http.Request) {
+	u, err := url.Parse(strings.TrimSpace(r.FormValue("redirected_url")))
+	want, _ := url.Parse(s.opts.RedirectURI)
+	if s.opts.RedirectURI == "" || err != nil || want == nil ||
+		!strings.EqualFold(u.Scheme, want.Scheme) || !strings.EqualFold(u.Host, want.Host) || u.Path != want.Path {
+		s.render(w, r, "✗ Paste the whole address Tesla sent you to; it starts with "+s.opts.RedirectURI)
+		return
+	}
+	// Check storage before spending the single-use authorization code.
+	if s.opts.Tokens == nil && s.opts.TokenCache == "" {
+		s.render(w, r, "✗ Could not save the refresh token: no token_cache path is configured.")
+		return
+	}
+	s.signInMu.Lock()
+	p := s.signIn
+	s.signIn = nil
+	s.signInMu.Unlock()
+	q := u.Query()
+	switch {
+	case p == nil:
+		s.render(w, r, "✗ No sign-in is in progress. Press Sign in with Tesla first.")
+		return
+	case subtle.ConstantTimeCompare([]byte(q.Get("state")), []byte(p.state)) != 1:
+		s.render(w, r, "✗ That address belongs to a different sign-in. Press Sign in with Tesla again.")
+		return
+	case s.now().Sub(p.at) > signInTTL:
+		s.render(w, r, "✗ The sign-in expired. Press Sign in with Tesla again.")
+		return
+	case q.Get("error") != "":
+		s.render(w, r, "✗ Tesla refused the sign-in: "+q.Get("error")+" "+q.Get("error_description"))
+		return
+	case q.Get("code") == "":
+		s.render(w, r, "✗ The address has no authorization code. Press Sign in with Tesla again.")
+		return
+	}
+	tok, err := s.client().exchangeCode(q.Get("code"), s.opts.RedirectURI)
+	if err != nil {
+		s.render(w, r, "✗ Code exchange failed: "+err.Error())
+		return
+	}
+	s.signInMu.Lock()
+	if s.signInGen != p.gen {
+		s.signInMu.Unlock()
+		s.render(w, r, "✗ A newer sign-in or pasted token replaced this one; token not overwritten.")
+		return
+	}
+	saveErr := s.saveRefreshToken(tok)
+	s.signInMu.Unlock()
+	if saveErr != nil {
+		s.render(w, r, "✗ Could not save the refresh token: "+saveErr.Error())
+		return
+	}
+	s.store.mu.Lock()
+	s.store.st.TokenSet = true
+	_ = s.store.saveState()
+	s.store.mu.Unlock()
+	msg := "✓ Signed in with Tesla; refresh token saved. Restart the gateway to use it for commands."
+	if s.opts.Tokens != nil {
+		msg = "✓ Signed in with Tesla; refresh token saved and in use. No restart needed."
 	}
 	s.render(w, r, msg)
 }
@@ -527,13 +759,27 @@ func (s *Server) saveEnrollment(w http.ResponseWriter, r *http.Request) {
 	profile := strings.TrimSpace(r.FormValue("profile"))
 	port, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("port")))
 	s.store.mu.Lock()
-	domain := s.store.st.Domain
+	if _, ok := r.PostForm["hostname"]; ok {
+		raw := strings.TrimSpace(r.PostFormValue("hostname"))
+		if raw != "" && !validHost(raw) {
+			s.store.mu.Unlock()
+			s.render(w, r, "✗ Telemetry hostname must be a bare host name, with no https://, port or path.")
+			return
+		}
+		// Storing an empty override when equal to Domain keeps it following
+		// later changes to step 1's Domain.
+		if strings.EqualFold(raw, s.store.st.Domain) {
+			raw = ""
+		}
+		s.store.st.Hostname = raw
+	}
+	hostname := s.store.st.telemetryHostname()
 	s.store.st.Profile = profile
 	s.store.st.Port = port
 	_ = s.store.saveState()
 	s.store.mu.Unlock()
 
-	ftc := enroll.Generate(profile, domain, port)
+	ftc := enroll.Generate(profile, hostname, port)
 	ca, err := s.chain(r.FormValue("ca"))
 	if err != nil {
 		s.render(w, r, "✗ "+err.Error())
@@ -595,11 +841,42 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 		s.render(w, r, "✗ Token refresh failed: "+err.Error())
 		return
 	}
-	if err := postEnroll(s.opts.ProxyURL, at, body, s.opts.ProxyTLS); err != nil {
+	res, err := postEnroll(s.opts.ProxyURL, at, body, s.opts.ProxyTLS)
+	if err != nil {
 		s.render(w, r, "✗ Enroll failed: "+err.Error())
 		return
 	}
-	s.render(w, r, "✓ Telemetry config sent. The car adopts it within a minute.")
+	s.render(w, r, enrollNotice(res))
+}
+
+// enrollNotice reports Tesla's answer: a skipped car needs action (the key
+// paired, newer firmware, a free config slot), so it is never hidden behind
+// "sent".
+func enrollNotice(res enrollResult) string {
+	if res.Updated == nil {
+		raw := res.Raw
+		if len(raw) > 300 {
+			raw = raw[:300] + "..."
+		}
+		return "Telemetry config sent; Tesla answered: " + raw
+	}
+	sk := res.skipped()
+	msg := "Telemetry config taken by " + itoa(*res.Updated) + " car(s); a car adopts it once awake."
+	switch {
+	case *res.Updated > 0 && len(sk) == 0:
+		msg = "✓ " + msg
+	case *res.Updated > 0:
+		msg = "⚠ " + msg
+	default:
+		msg = "✗ " + msg
+	}
+	if len(sk) > 0 {
+		msg += " Tesla skipped " + strings.Join(sk, ", ") + "."
+		if res.hasReason("missing_key") {
+			msg += " missing_key: pair the key with the link in step 6, then enroll again."
+		}
+	}
+	return msg
 }
 
 // enrolling is the listed cars step 7 enrolls: the configured ones, or all

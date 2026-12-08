@@ -5,7 +5,7 @@
 #
 # `version` must match the image tag. The release workflow checks it on a tag.
 name: Community TeslaFleet
-version: "0.2.2"
+version: "0.3.0"
 slug: community_teslafleet
 description: Tesla Fleet Telemetry for Home Assistant, with an optional Fleet API for TeslaMate
 url: https://github.com/sqmagellan/community-teslafleet
@@ -57,6 +57,7 @@ schema:
   tesla_client_secret: password?
   tesla_refresh_token: password?
   fleet_api_url: url?
+  redirect_uri: url?
   tls_cert: str?
   tls_key: str?
   log_level: list(debug|info|warn|error)

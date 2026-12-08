@@ -18,7 +18,7 @@ configuration:
     name: Entity naming
     description: >-
       name builds entity IDs from the car's name, such as
-      sensor.tesla_serenity_battery, and keeps the VIN out of them. vin uses
+      sensor.tesla_serenity_battery_level, and keeps the VIN out of them. vin uses
       the VIN. The VIN is the device serial number either way.
   telemetry_profile:
     name: Streaming frequency
@@ -64,6 +64,12 @@ configuration:
       https://fleet-api.prd.na.vn.cloud.tesla.com for North America and Asia
       Pacific, https://fleet-api.prd.eu.vn.cloud.tesla.com for Europe. Needed
       for partner registration and navigation.
+  redirect_uri:
+    name: OAuth redirect URI
+    description: >-
+      Optional redirect URI registered in your Tesla app. Setting it turns on
+      Sign in with Tesla in the wizard so you do not have to run the OAuth code
+      exchange by hand. The page does not need to exist.
   tls_cert:
     name: TLS certificate
     description: >-

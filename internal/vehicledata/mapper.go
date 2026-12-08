@@ -67,13 +67,13 @@ func Build(snap store.Snapshot, d store.Derived, veh config.Vehicle, tmpl *Templ
 	if d.Driving {
 		ds["shift_state"] = store.ShiftState(snap, d)
 		if sp, ok := snap.Num(store.FieldVehicleSpeed); ok {
-			ds["speed"] = int(round1(SpeedToMph(sp, units.SpeedInput)))
+			ds["speed"] = int(math.Round(SpeedToMph(sp, units.SpeedInput)))
 		}
 	} else {
 		ds["speed"] = nil
 		ds["shift_state"] = nil
 	}
-	ds["power"] = drivePower(snap, d)
+	ds["power"] = DrivePower(snap, d)
 
 	// ---- charge_state ----
 	// battery_level and usable_battery_level are DIFFERENT numbers on a real car:
@@ -111,27 +111,47 @@ func Build(snap store.Snapshot, d store.Derived, veh config.Vehicle, tmpl *Templ
 		cs["battery_range"] = mi
 		cs["ideal_battery_range"] = mi
 	}
+	if r, ok := snap.Num(store.FieldIdealBatteryRange); ok {
+		cs["ideal_battery_range"] = round1(RangeToMiles(r, units.RangeInput))
+	}
 	if r, ok := snap.Num(store.FieldEstBatteryRange); ok {
 		cs["est_battery_range"] = round1(RangeToMiles(r, units.RangeInput))
 	}
-	if p, ok := snap.ChargerPower(); ok {
-		cs["charger_power"] = int(p)
+	if d.Charging {
+		if p, ok := snap.ChargerPower(); ok {
+			cs["charger_power"] = int(math.Round(p))
+		}
+	} else if _, ok := snap.ChargerPower(); ok {
+		cs["charger_power"] = 0
 	}
 	if lim, ok := snap.Num(store.FieldChargeLimitSoc); ok {
-		cs["charge_limit_soc"] = int(lim)
+		cs["charge_limit_soc"] = int(math.Round(lim))
 	}
 	if e, ok := snap.ChargeEnergyAdded(); ok {
 		cs["charge_energy_added"] = round1(e)
+	}
+	if r, ok := snap.Num(store.FieldChargeRate); ok {
+		cs["charge_rate"] = round1(r)
 	}
 	if t, ok := snap.Num(store.FieldTimeToFullCharge); ok {
 		cs["time_to_full_charge"] = round1(t)
 	}
 	if v, ok := snap.Num(store.FieldChargerVoltage); ok {
-		cs["charger_voltage"] = int(v)
+		cs["charger_voltage"] = int(math.Round(v))
 	}
 	if a, ok := snap.Num(store.FieldChargeAmps); ok {
-		cs["charger_actual_current"] = int(a)
-		cs["charge_current_request"] = int(a)
+		amps := int(math.Round(a))
+		cs["charger_actual_current"] = amps
+		cs["charge_current_request"] = amps
+	}
+	if a, ok := snap.Num(store.FieldChargeCurrentRequest); ok {
+		cs["charge_current_request"] = int(math.Round(a))
+	}
+	if a, ok := snap.Num(store.FieldChargeCurrentReqMax); ok {
+		cs["charge_current_request_max"] = int(math.Round(a))
+	}
+	if ph, ok := snap.Num(store.FieldChargerPhases); ok {
+		cs["charger_phases"] = int(math.Round(ph))
 	}
 	if b, ok := snap.Bool(store.FieldChargePortDoorOpen); ok {
 		cs["charge_port_door_open"] = b
@@ -221,7 +241,8 @@ func chargingState(snap store.Snapshot, d store.Derived) string {
 	return "Disconnected"
 }
 
-// drivePower returns kW: negative while charging, pack power while driving.
+// DrivePower returns kW: negative while charging, pack power while driving.
+// Shared with the WebSocket stream so HTTP and WSS cannot disagree.
 //
 // Sign convention follows the Fleet API: charging is negative, discharging
 // positive. PackCurrent decays to a small residual when parked and never
@@ -230,12 +251,12 @@ func chargingState(snap store.Snapshot, d store.Derived) string {
 //
 // PackVoltage/PackCurrent must be enrolled in the telemetry field set for this
 // to produce anything; without them power stays 0, as it did before.
-func drivePower(snap store.Snapshot, d store.Derived) int {
+func DrivePower(snap store.Snapshot, d store.Derived) int {
 	// Only while charging: DCChargingPower keeps a small residual after a
 	// session, and counting it here zeroed the power of every later drive.
 	if d.Charging {
 		if p, ok := snap.ChargerPower(); ok && p > 0 {
-			return -int(p)
+			return -int(math.Round(p))
 		}
 	}
 	if d.Driving {

@@ -104,7 +104,7 @@ func TestDrivePower_SignConvention(t *testing.T) {
 		store.FieldPackVoltage: {Value: 400.0},
 		store.FieldPackCurrent: {Value: -25.0}, // discharging
 	}}
-	if got := drivePower(driving, store.Derived{Driving: true}); got != 10 {
+	if got := DrivePower(driving, store.Derived{Driving: true}); got != 10 {
 		t.Errorf("driving power = %d, want +10", got)
 	}
 	// Regen: current flows into the pack mid-drive, so power goes negative.
@@ -112,18 +112,18 @@ func TestDrivePower_SignConvention(t *testing.T) {
 		store.FieldPackVoltage: {Value: 400.0},
 		store.FieldPackCurrent: {Value: 25.0},
 	}}
-	if got := drivePower(regen, store.Derived{Driving: true}); got != -10 {
+	if got := DrivePower(regen, store.Derived{Driving: true}); got != -10 {
 		t.Errorf("regen power = %d, want -10", got)
 	}
 	// Parked with the same residual telemetry must stay at 0: PackCurrent never
 	// reaches a clean zero, so an unguarded mapping trickles forever.
-	if got := drivePower(driving, store.Derived{}); got != 0 {
+	if got := DrivePower(driving, store.Derived{}); got != 0 {
 		t.Errorf("parked power = %d, want 0", got)
 	}
 	charging := store.Snapshot{Fields: map[string]store.FieldValue{
 		store.FieldACChargingPower: {Value: 11.0},
 	}}
-	if got := drivePower(charging, store.Derived{Charging: true}); got != -11 {
+	if got := DrivePower(charging, store.Derived{Charging: true}); got != -11 {
 		t.Errorf("charging power = %d, want -11", got)
 	}
 	// DCChargingPower keeps a residual after a fast-charge session. It must not
@@ -134,7 +134,17 @@ func TestDrivePower_SignConvention(t *testing.T) {
 		store.FieldDCChargingPower: {Value: 0.099},
 		store.FieldACChargingPower: {Value: 0.0},
 	}}
-	if got := drivePower(afterDC, store.Derived{Driving: true}); got != 10 {
+	if got := DrivePower(afterDC, store.Derived{Driving: true}); got != 10 {
 		t.Errorf("driving power after a DC session = %d, want +10", got)
+	}
+	// REST charge_state.charger_power must also zero when not charging, even if
+	// a residual >= 0.5 kW reading remains in the snapshot.
+	parkedResidual := store.Snapshot{Fields: map[string]store.FieldValue{
+		store.FieldDCChargingPower: {Value: 0.7},
+	}}
+	doc := Build(parkedResidual, store.Derived{State: "online", Charging: false}, config.Vehicle{VIN: "V"}, nil, config.Units{}, time.Now())
+	cs := doc["charge_state"].(map[string]any)
+	if cs["charger_power"] != 0 {
+		t.Errorf("parked REST charger_power = %v, want 0", cs["charger_power"])
 	}
 }

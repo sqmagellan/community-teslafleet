@@ -78,11 +78,13 @@ func (s *Server) Handler() http.HandlerFunc {
 			return
 		}
 		defer conn.Close()
+		conn.SetReadLimit(64 * 1024)
 
 		var wmu sync.Mutex
 		write := func(v any) error {
 			wmu.Lock()
 			defer wmu.Unlock()
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			return conn.WriteJSON(v)
 		}
 
@@ -166,16 +168,28 @@ func (s *Server) lookupTag(tag string) (config.Vehicle, bool) {
 func (s *Server) push(veh config.Vehicle, tag string, write func(any) error, stop chan struct{}) {
 	t := time.NewTicker(s.interval)
 	defer t.Stop()
+	var (
+		lastGen uint64
+		lastD   store.Derived
+		lastCSV string
+	)
 	for {
 		select {
 		case <-stop:
 			return
 		case <-t.C:
-			snap, _ := s.store.Snapshot(veh.VIN)
 			now := s.store.Now()
+			gen := s.store.Generation()
+			snap, _ := s.store.Snapshot(veh.VIN)
 			d := store.Derive(snap, s.cfg.State, now)
-			csv := buildCSV(snap, d, s.cfg.Units, now)
-			if err := write(map[string]any{"msg_type": "data:update", "tag": tag, "value": csv}); err != nil {
+			// Reuse the formatted CSV while state and derived flags are unchanged
+			// (still send every tick so TeslaMate's 30 s inactivity timer resets).
+			if lastCSV == "" || snap.LastV.IsZero() || gen != lastGen || d != lastD {
+				lastCSV = buildCSV(snap, d, s.cfg.Units, now)
+				lastGen = gen
+				lastD = d
+			}
+			if err := write(map[string]any{"msg_type": "data:update", "tag": tag, "value": lastCSV}); err != nil {
 				return
 			}
 		}
@@ -210,7 +224,7 @@ func buildCSV(snap store.Snapshot, d store.Derived, units config.Units, now time
 
 	if d.Driving {
 		if v, ok := snap.Num(store.FieldVehicleSpeed); ok {
-			f[1] = strconv.Itoa(int(vehicledata.SpeedToMph(v, units.SpeedInput) + 0.5))
+			f[1] = strconv.Itoa(int(math.Round(vehicledata.SpeedToMph(v, units.SpeedInput))))
 		}
 	}
 	if v, ok := snap.Num(store.FieldOdometer); ok {
@@ -228,28 +242,13 @@ func buildCSV(snap store.Snapshot, d store.Derived, units config.Units, now time
 		f[6] = strconv.FormatFloat(lat, 'f', 6, 64)
 		f[7] = strconv.FormatFloat(lng, 'f', 6, 64)
 	}
-	f[8] = strconv.Itoa(drivePower(snap, d)) // power (numeric → real online)
+	f[8] = strconv.Itoa(vehicledata.DrivePower(snap, d)) // power (numeric → real online)
 	f[9] = store.ShiftState(snap, d)
 	if v, ok := snap.Num(store.FieldRatedRange); ok {
-		f[10] = strconv.Itoa(int(vehicledata.RangeToMiles(v, units.RangeInput) + 0.5))
+		f[10] = strconv.Itoa(int(math.Round(vehicledata.RangeToMiles(v, units.RangeInput))))
 	}
 	if v, ok := snap.Num(store.FieldEstBatteryRange); ok {
-		f[11] = strconv.Itoa(int(vehicledata.RangeToMiles(v, units.RangeInput) + 0.5))
+		f[11] = strconv.Itoa(int(math.Round(vehicledata.RangeToMiles(v, units.RangeInput))))
 	}
 	return strings.Join(f, ",")
-}
-
-// drivePower mirrors the HTTP vehicle_data mapping: negative while charging,
-// pack power while driving. The two paths must agree — TeslaMate reads both for
-// the same instant and a disagreement shows up as a sawtooth in the history.
-func drivePower(snap store.Snapshot, d store.Derived) int {
-	if p, ok := snap.ChargerPower(); ok && p > 0 {
-		return -int(p) // charging draws negative drive power
-	}
-	if d.Driving {
-		if kw, ok := vehicledata.PackPowerKW(snap); ok {
-			return int(math.Round(kw))
-		}
-	}
-	return 0
 }

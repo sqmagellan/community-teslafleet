@@ -58,10 +58,11 @@ func New(path string, maxMB int, log *slog.Logger) (*Recorder, error) {
 	if path == "" {
 		return nil, nil
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, err
 	}
+	_ = os.Chmod(path, 0o600)
 	info, _ := f.Stat()
 	var size int64
 	if info != nil {
@@ -95,7 +96,7 @@ func (r *Recorder) Record(vin, field string, value any) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.closed {
+	if r.closed || r.f == nil {
 		return
 	}
 	n, err := r.w.Write(b)
@@ -122,9 +123,11 @@ func (r *Recorder) rotate() {
 		r.log.Warn("recorder close before rotate failed", "path", r.path, "err", err)
 	}
 	_ = os.Rename(r.path, r.path+".1") // keep one backup
-	f, err := os.OpenFile(r.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	f, err := os.OpenFile(r.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		r.log.Warn("recorder rotate reopen failed", "err", err)
+		r.f = nil
+		r.size = 0
+		r.note("rotate", err)
 		return
 	}
 	r.f = f
@@ -155,7 +158,7 @@ func (r *Recorder) Close() {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.closed {
+	if r.closed || r.f == nil {
 		return
 	}
 	r.closed = true

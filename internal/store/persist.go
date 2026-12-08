@@ -50,9 +50,10 @@ func (s *Store) Save(path string) error {
 		return err
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
+	_ = os.Chmod(tmp, 0o600)
 	return os.Rename(tmp, path) // atomic replace
 }
 
@@ -81,12 +82,17 @@ func (s *Store) Load(path string) (int, error) {
 			continue // excluded by allow-list
 		}
 		v.mu.Lock()
+		now := s.now()
 		for name, fv := range pv.Fields {
 			// A gear other than P is only true while the car is streaming. HA
 			// and TeslaMate read the field directly, so a restored D would
 			// show a parked car in gear until its next drive.
 			if name == FieldGear && GearString(fv.Value) != "P" {
 				continue
+			}
+			// Drop any future SourceAt persisted by an earlier build.
+			if !fv.SourceAt.IsZero() && fv.SourceAt.After(now.Add(MaxSourceSkew)) {
+				fv.SourceAt = time.Time{}
 			}
 			v.fields[name] = fv
 		}
@@ -120,17 +126,31 @@ func (s *Store) Persist(ctx context.Context, path string, interval time.Duration
 	}
 	t := time.NewTicker(interval)
 	defer t.Stop()
+	lastGen := s.Generation()
+	savedOnce := false
+	saveIfChanged := func(force bool) {
+		g := s.Generation()
+		if !force && savedOnce && g == lastGen {
+			return
+		}
+		if err := s.Save(path); err != nil {
+			if force {
+				log.Warn("state snapshot save failed on shutdown", "path", path, "err", err)
+			} else {
+				log.Warn("state snapshot save failed", "path", path, "err", err)
+			}
+			return
+		}
+		lastGen = g
+		savedOnce = true
+	}
 	for {
 		select {
 		case <-ctx.Done():
-			if err := s.Save(path); err != nil {
-				log.Warn("state snapshot save failed on shutdown", "path", path, "err", err)
-			}
+			saveIfChanged(true)
 			return
 		case <-t.C:
-			if err := s.Save(path); err != nil {
-				log.Warn("state snapshot save failed", "path", path, "err", err)
-			}
+			saveIfChanged(false)
 		}
 	}
 }

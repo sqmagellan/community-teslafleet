@@ -54,9 +54,11 @@ func FailClosedTLS() *tls.Config {
 // speaks HTTPS, since TLS settings protect nothing on an http:// URL, and it
 // follows no redirect, which could carry the token to another endpoint.
 func NewProxyClient(tc *tls.Config) *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = tc
 	return &http.Client{
 		Timeout:   30 * time.Second,
-		Transport: httpsOnly{&http.Transport{TLSClientConfig: tc}},
+		Transport: httpsOnly{tr},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return errors.New("the command proxy answered with a redirect; not following it")
 		},

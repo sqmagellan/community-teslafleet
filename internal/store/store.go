@@ -5,6 +5,7 @@ package store
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -21,47 +22,50 @@ const (
 	FieldACChargingPower = "ACChargingPower"
 	FieldDCChargingPower = "DCChargingPower"
 	// Optional/enriched fields (Phase 6) — handled if present.
-	FieldBatteryLevel       = "BatteryLevel"
-	FieldEnergyRemaining    = "EnergyRemaining"
-	FieldLifetimeEnergyUsed = "LifetimeEnergyUsed"
-	FieldIdealBatteryRange  = "IdealBatteryRange"
-	FieldChargeRate         = "ChargeRateMilePerHour"
-	FieldInsideTemp         = "InsideTemp"
-	FieldOutsideTemp        = "OutsideTemp"
-	FieldIsClimateOn        = "HvacPower"
-	FieldLocked             = "Locked"
-	FieldSentryMode         = "SentryMode"
-	FieldDoorState          = "DoorState"
-	FieldWindowFd           = "FdWindow"
-	FieldWindowFp           = "FpWindow"
-	FieldWindowRd           = "RdWindow"
-	FieldWindowRp           = "RpWindow"
-	FieldChargeState        = "DetailedChargeState"
-	FieldChargeStateRaw     = "ChargeState"
-	FieldChargeLimitSoc     = "ChargeLimitSoc"
-	FieldChargePortDoorOpen = "ChargePortDoorOpen"
-	FieldChargePortLatch    = "ChargePortLatch"
-	FieldChargingCableType  = "ChargingCableType"
-	FieldChargeEnergyIn     = "ACChargingEnergyIn"
-	FieldDCChargingEnergyIn  = "DCChargingEnergyIn"
-	FieldTimeToFullCharge   = "TimeToFullCharge"
-	FieldChargerVoltage     = "ChargerVoltage"
-	FieldChargeAmps         = "ChargeAmps"
-	FieldCenterDisplay      = "CenterDisplay"
-	FieldVersion            = "Version"
-	FieldDriverSeatOccupied = "DriverSeatOccupied"
-	FieldLocatedAtHome      = "LocatedAtHome"
-	FieldDestinationLocation = "DestinationLocation"
-	FieldOriginLocation     = "OriginLocation"
-	FieldTpmsFL             = "TpmsPressureFl"
-	FieldTpmsFR             = "TpmsPressureFr"
-	FieldTpmsRL             = "TpmsPressureRl"
-	FieldTpmsRR             = "TpmsPressureRr"
-	FieldTpmsHardWarnings   = "TpmsHardWarnings"
-	FieldTpmsSoftWarnings   = "TpmsSoftWarnings"
-	FieldPackVoltage        = "PackVoltage"
-	FieldPackCurrent        = "PackCurrent"
-	FieldHvacLeftTempReq    = "HvacLeftTemperatureRequest"
+	FieldBatteryLevel         = "BatteryLevel"
+	FieldEnergyRemaining      = "EnergyRemaining"
+	FieldLifetimeEnergyUsed   = "LifetimeEnergyUsed"
+	FieldIdealBatteryRange    = "IdealBatteryRange"
+	FieldChargeRate           = "ChargeRateMilePerHour"
+	FieldInsideTemp           = "InsideTemp"
+	FieldOutsideTemp          = "OutsideTemp"
+	FieldIsClimateOn          = "HvacPower"
+	FieldLocked               = "Locked"
+	FieldSentryMode           = "SentryMode"
+	FieldDoorState            = "DoorState"
+	FieldWindowFd             = "FdWindow"
+	FieldWindowFp             = "FpWindow"
+	FieldWindowRd             = "RdWindow"
+	FieldWindowRp             = "RpWindow"
+	FieldChargeState          = "DetailedChargeState"
+	FieldChargeStateRaw       = "ChargeState"
+	FieldChargeLimitSoc       = "ChargeLimitSoc"
+	FieldChargePortDoorOpen   = "ChargePortDoorOpen"
+	FieldChargePortLatch      = "ChargePortLatch"
+	FieldChargingCableType    = "ChargingCableType"
+	FieldChargeEnergyIn       = "ACChargingEnergyIn"
+	FieldDCChargingEnergyIn   = "DCChargingEnergyIn"
+	FieldTimeToFullCharge     = "TimeToFullCharge"
+	FieldChargerVoltage       = "ChargerVoltage"
+	FieldChargeAmps           = "ChargeAmps"
+	FieldChargeCurrentRequest = "ChargeCurrentRequest"
+	FieldChargeCurrentReqMax  = "ChargeCurrentRequestMax"
+	FieldChargerPhases        = "ChargerPhases"
+	FieldCenterDisplay        = "CenterDisplay"
+	FieldVersion              = "Version"
+	FieldDriverSeatOccupied   = "DriverSeatOccupied"
+	FieldLocatedAtHome        = "LocatedAtHome"
+	FieldDestinationLocation  = "DestinationLocation"
+	FieldOriginLocation       = "OriginLocation"
+	FieldTpmsFL               = "TpmsPressureFl"
+	FieldTpmsFR               = "TpmsPressureFr"
+	FieldTpmsRL               = "TpmsPressureRl"
+	FieldTpmsRR               = "TpmsPressureRr"
+	FieldTpmsHardWarnings     = "TpmsHardWarnings"
+	FieldTpmsSoftWarnings     = "TpmsSoftWarnings"
+	FieldPackVoltage          = "PackVoltage"
+	FieldPackCurrent          = "PackCurrent"
+	FieldHvacLeftTempReq      = "HvacLeftTemperatureRequest"
 	// Active-route fields (stream only while navigating).
 	FieldMilesToArrival    = "MilesToArrival"
 	FieldMinutesToArrival  = "MinutesToArrival"
@@ -82,13 +86,14 @@ type FieldValue struct {
 }
 
 // Ordering by the car's own timestamp has two guards against a car clock that
-// steps. maxSourceSkew: a held SourceAt more than this far ahead of the
-// gateway's clock no longer orders later readings (a clock that ran ahead and
-// was corrected). maxReorder: a reading more than this much older than the held
-// one is taken in arrival order (a clock that stepped back). The late records
-// this guards against are seconds to a few minutes old.
+// steps or wakes up ahead (teslamotors/fleet-telemetry#386: initial wake
+// bursts can carry createdAt 30 s to 5 min in the future before NTP syncs).
+// MaxSourceSkew: a timestamp further ahead of the gateway's clock than this is
+// not trusted or stored, so a wake spike cannot poison SourceAt and drop real
+// updates. maxReorder: a reading more than this much older than the held one is
+// taken in arrival order (a clock that stepped back).
 const (
-	maxSourceSkew = 5 * time.Minute
+	MaxSourceSkew = 30 * time.Second
 	maxReorder    = 10 * time.Minute
 )
 
@@ -99,6 +104,10 @@ type Snapshot struct {
 	Connectivity string
 	ConnAt       time.Time
 	LastV        time.Time
+	// LastActivity is when any telemetry record last arrived for this vehicle,
+	// including stale/dropped ones. Used for ingest liveness (/healthz) without
+	// advancing the accepted observation timestamp (LastV).
+	LastActivity time.Time
 	// MovingAt is when VehicleSpeed last arrived at or above movingSpeed; zero
 	// if it has not since this process started. See isDriving.
 	MovingAt time.Time
@@ -242,7 +251,10 @@ type vehicle struct {
 	fields       map[string]FieldValue
 	connectivity string
 	connAt       time.Time
+	connSourceAt time.Time
+	maxSourceAt  time.Time
 	lastV        time.Time
+	lastActivity time.Time
 	movingAt     time.Time
 	restored     bool
 }
@@ -252,6 +264,7 @@ type Store struct {
 	mu       sync.RWMutex
 	vehicles map[string]*vehicle
 	now      func() time.Time
+	gen      atomic.Uint64
 
 	// allow restricts which VINs are accepted. When non-nil, only listed VINs are
 	// stored (an explicit allow-list from config). When nil (no VINs configured),
@@ -259,6 +272,10 @@ type Store struct {
 	// truth for which cars exist.
 	allow map[string]bool
 }
+
+// Generation increments whenever accepted state changes, so periodic
+// persistence can skip unchanged snapshots.
+func (s *Store) Generation() uint64 { return s.gen.Load() }
 
 // New creates a Store pre-populated with the given VINs. Only pre-populated VINs
 // are tracked: telemetry for unknown VINs is dropped (get() is then a pure RLock
@@ -326,16 +343,26 @@ func (s *Store) SetFieldAt(vin, field string, value any, sourceAt time.Time) boo
 	}
 	v.mu.Lock()
 	now := s.now()
+	v.lastActivity = now
 	prev := v.fields[field]
+	// Never let a future wake timestamp poison SourceAt (fleet-telemetry#386).
+	if !sourceAt.IsZero() && sourceAt.After(now.Add(MaxSourceSkew)) {
+		sourceAt = time.Time{}
+	}
+	if !prev.SourceAt.IsZero() && prev.SourceAt.After(now.Add(MaxSourceSkew)) {
+		prev.SourceAt = time.Time{}
+	}
 	if isStale(sourceAt, prev.SourceAt, now) {
 		prev.Count++
 		v.fields[field] = prev
-		v.lastV = now
 		v.mu.Unlock()
 		return false
 	}
 	if sourceAt.IsZero() {
 		sourceAt = prev.SourceAt
+	}
+	if !sourceAt.IsZero() && (v.maxSourceAt.IsZero() || sourceAt.After(v.maxSourceAt)) {
+		v.maxSourceAt = sourceAt
 	}
 	v.fields[field] = FieldValue{Value: value, UpdatedAt: now, SourceAt: sourceAt, Count: prev.Count + 1}
 	if field == FieldVehicleSpeed {
@@ -346,6 +373,7 @@ func (s *Store) SetFieldAt(vin, field string, value any, sourceAt time.Time) boo
 	v.lastV = now
 	v.restored = false
 	v.mu.Unlock()
+	s.gen.Add(1)
 	return true
 }
 
@@ -355,21 +383,44 @@ func isStale(src, held, now time.Time) bool {
 	if src.IsZero() || held.IsZero() || !src.Before(held) {
 		return false
 	}
-	return !held.After(now.Add(maxSourceSkew)) && held.Sub(src) <= maxReorder
+	return !held.After(now.Add(MaxSourceSkew)) && held.Sub(src) <= maxReorder
 }
 
 // SetConnectivity records the latest connectivity status (online/offline/reconnect).
 // The vehicle is auto-registered on first sight unless excluded by the allow-list.
 func (s *Store) SetConnectivity(vin, status string) {
+	s.SetConnectivityAt(vin, status, time.Time{})
+}
+
+// SetConnectivityAt records connectivity with the car's event timestamp when
+// available. A stale "offline" event older than newer telemetry or connectivity
+// (compared strictly in the vehicle's clock domain, never against gateway
+// receipt time) is ignored so a dying secondary socket cannot flip an active
+// car offline.
+func (s *Store) SetConnectivityAt(vin, status string, sourceAt time.Time) {
 	v := s.getOrCreate(vin)
 	if v == nil {
 		return
 	}
 	now := s.now()
 	v.mu.Lock()
+	if !sourceAt.IsZero() && sourceAt.After(now.Add(MaxSourceSkew)) {
+		sourceAt = time.Time{}
+	}
+	if status == "offline" && !sourceAt.IsZero() {
+		if (!v.maxSourceAt.IsZero() && sourceAt.Before(v.maxSourceAt) && v.maxSourceAt.Sub(sourceAt) <= maxReorder) ||
+			(!v.connSourceAt.IsZero() && sourceAt.Before(v.connSourceAt) && v.connSourceAt.Sub(sourceAt) <= maxReorder) {
+			v.mu.Unlock()
+			return
+		}
+	}
 	v.connectivity = status
 	v.connAt = now
+	if !sourceAt.IsZero() && (v.connSourceAt.IsZero() || sourceAt.After(v.connSourceAt)) {
+		v.connSourceAt = sourceAt
+	}
 	v.mu.Unlock()
+	s.gen.Add(1)
 }
 
 // Snapshot returns a deep-ish copy of a vehicle's current state.
@@ -392,6 +443,7 @@ func (s *Store) Snapshot(vin string) (Snapshot, bool) {
 		Connectivity: v.connectivity,
 		ConnAt:       v.connAt,
 		LastV:        v.lastV,
+		LastActivity: v.lastActivity,
 		MovingAt:     v.movingAt,
 		Restored:     v.restored,
 	}, true
@@ -439,8 +491,12 @@ func (s *Store) LastIngest() time.Time {
 	var last time.Time
 	for _, v := range vehicles {
 		v.mu.RLock()
-		if v.lastV.After(last) {
-			last = v.lastV
+		t := v.lastActivity
+		if t.IsZero() {
+			t = v.lastV
+		}
+		if t.After(last) {
+			last = t
 		}
 		v.mu.RUnlock()
 	}

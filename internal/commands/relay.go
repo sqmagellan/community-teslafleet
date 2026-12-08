@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -76,13 +77,13 @@ func Entities(cfg config.Commands) []Entity {
 		{Key: "media_vol_down", Component: "button", Name: "Volume down"},
 		// Switches.
 		{Key: "charging", Component: "switch", Name: "Charging", StateKey: "charging"},
-		{Key: "sentry", Component: "switch", Name: "Sentry mode", StateKey: "sentry"},
+		{Key: "sentry", Component: "switch", Name: "Sentry mode", StateKey: "sentry_mode"},
 		{Key: "steering_wheel_heater", Component: "switch", Name: "Steering wheel heater"},
 		{Key: "cabin_overheat", Component: "switch", Name: "Cabin overheat protection"},
 		{Key: "preconditioning_max", Component: "switch", Name: "Preconditioning (max)"},
 		{Key: "guest_mode", Component: "switch", Name: "Guest mode"},
 		// Lock.
-		{Key: "lock", Component: "lock", Name: "Lock", StateKey: "locked"},
+		{Key: "lock", Component: "lock", Name: "Lock", StateKey: "lock"},
 		// Climate (proper thermostat entity: on/off + target temp + current temp).
 		{Key: "climate", Component: "climate", Name: "Climate"},
 		// Covers. DoorState carries TrunkFront/TrunkRear, so all four have real state.
@@ -1036,37 +1037,84 @@ func (r *Relay) wakeAndWait(vin string) error {
 	}
 }
 
+// EnrollResult captures Tesla's response to fleet_telemetry_config.
+type EnrollResult struct {
+	Updated *int                `json:"updated_vehicles,omitempty"`
+	Skipped map[string][]string `json:"skipped_vehicles,omitempty"`
+	Raw     string              `json:"raw,omitempty"`
+}
+
+// SkippedSummary formats skipped VINs and reasons in deterministic order.
+func (e EnrollResult) SkippedSummary() []string {
+	reasons := make([]string, 0, len(e.Skipped))
+	for r := range e.Skipped {
+		reasons = append(reasons, r)
+	}
+	sort.Strings(reasons)
+	var out []string
+	for _, r := range reasons {
+		for _, vin := range e.Skipped[r] {
+			out = append(out, vin+" ("+r+")")
+		}
+	}
+	return out
+}
+
 // Enroll pushes a fleet_telemetry_config to the vehicle-command proxy using the
 // relay's own OAuth token (no contention with the command relay's token). payload
-// is the raw fleet_telemetry_config JSON. A non-2xx response (including its body)
-// is returned as an error.
+// is the raw fleet_telemetry_config JSON. A non-2xx response or a response with
+// updated_vehicles == 0 is returned as an error.
 func (r *Relay) Enroll(payload []byte) error {
-	body, err := enrollBody(payload, r.vinList())
+	res, err := r.EnrollDetail(payload)
 	if err != nil {
 		return err
 	}
+	if res.Updated == nil {
+		return fmt.Errorf("unrecognized enroll response: %s", res.Raw)
+	}
+	if *res.Updated == 0 {
+		if sk := res.SkippedSummary(); len(sk) > 0 {
+			return fmt.Errorf("updated 0 vehicles; skipped: %s", strings.Join(sk, ", "))
+		}
+		return fmt.Errorf("updated 0 vehicles")
+	}
+	return nil
+}
+
+// EnrollDetail pushes a fleet_telemetry_config and returns Tesla's parsed response.
+func (r *Relay) EnrollDetail(payload []byte) (EnrollResult, error) {
+	body, err := enrollBody(payload, r.vinList())
+	if err != nil {
+		return EnrollResult{}, err
+	}
 	tok, err := r.tm.token()
 	if err != nil {
-		return fmt.Errorf("token: %w", err)
+		return EnrollResult{}, fmt.Errorf("token: %w", err)
 	}
 	urlStr := fmt.Sprintf("%s/api/1/vehicles/fleet_telemetry_config", r.proxy)
 	req, err := http.NewRequest(http.MethodPost, urlStr, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return EnrollResult{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := r.client.Do(req)
 	r.proxyHealth.note(err)
 	if err != nil {
-		return err
+		return EnrollResult{}, err
 	}
 	defer resp.Body.Close()
 	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(rb)))
+		return EnrollResult{}, fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(rb)))
 	}
-	return nil
+	var out struct {
+		Response *EnrollResult `json:"response"`
+	}
+	if err := json.Unmarshal(rb, &out); err != nil || out.Response == nil || out.Response.Updated == nil {
+		return EnrollResult{Raw: strings.TrimSpace(string(rb))}, nil
+	}
+	return *out.Response, nil
 }
 
 // vinList returns the configured VINs in a stable order.
@@ -1117,6 +1165,16 @@ func (r *Relay) post(urlStr string, body map[string]any) error {
 		}
 		rb, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
+		// A 401 means the cached access token was revoked early; invalidate it
+		// and refresh once so commands recover immediately instead of failing
+		// for up to 8 hours.
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+			r.tm.invalidateAccess(tok)
+			if refreshed, terr := r.tm.token(); terr == nil {
+				tok = refreshed
+				continue
+			}
+		}
 		// A 429 means Tesla did not run the request, so one retry after the
 		// delay it names cannot double-fire anything.
 		if resp.StatusCode == http.StatusTooManyRequests && attempt == 0 {
@@ -1284,9 +1342,24 @@ func (t *tokenManager) adopt(tok string) error {
 	return err
 }
 
+// invalidateAccess drops a cached access token if it still matches stale, so
+// an unexpected HTTP 401 triggers an immediate refresh.
+func (t *tokenManager) invalidateAccess(stale string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.access == stale {
+		t.access = ""
+		t.expiry = time.Time{}
+	}
+}
+
 func (t *tokenManager) persist() error {
 	if t.cachePath == "" {
 		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(t.cachePath), 0o755); err != nil {
+		t.log.Warn("persist refresh token mkdir failed", "err", err)
+		return err
 	}
 	tmp := t.cachePath + ".tmp"
 	if err := os.WriteFile(tmp, []byte(t.refresh), 0o600); err != nil {

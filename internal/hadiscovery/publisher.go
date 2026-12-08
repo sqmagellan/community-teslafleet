@@ -1,9 +1,12 @@
 package hadiscovery
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -49,16 +52,38 @@ type Publisher struct {
 	annGen uint64
 	discMu sync.Mutex
 
+	// retiredCleared tracks broker+prefix+device keys whose retired v0.2 topics
+	// have already been cleared once (persisted to a marker file when a data dir
+	// exists). Guarded by discMu.
+	retiredCleared map[string]bool
+	retiredLoaded  bool
+	// genericKeyOwner maps "vin|component|key" -> Tesla field name to prevent two
+	// distinct raw fields that normalize to the same key from overwriting one
+	// another's discovery topic. Guarded by annMu.
+	genericKeyOwner map[string]string
+	// rawCleared tracks legacy raw_<Field> topics cleared for fields outside
+	// enroll.Fields during migration. Guarded by annMu.
+	rawCleared map[string]bool
+
 	// covered is the set of telemetry field names represented by a curated entity;
 	// generic per-field discovery skips them. Computed once.
 	covered map[string]bool
 
 	// lastState is the last state document published per VIN; sticky lists the keys
 	// carried forward from it when a tick's document lacks them (see carryForward).
+	// lastStateBytes/lastStateAt/lastTrackers skip redundant publishes while idle.
 	// Only touched from the single publishState goroutine, so no lock is needed.
-	lastState map[string]map[string]any
-	sticky    []string
+	lastState      map[string]map[string]any
+	lastStateBytes map[string][]byte
+	lastStateAt    map[string]time.Time
+	lastTrackers   map[string]map[string][]byte
+	lastPubGen     uint64
+	sticky         []string
 }
+
+// stateRefreshInterval bounds how long an unchanged QoS-0 state payload is
+// skipped, so a dropped QoS-0 packet still self-heals without churning HA every 2s.
+const stateRefreshInterval = 60 * time.Second
 
 func NewPublisher(cfg *config.Config, st *store.Store, relay *commands.Relay, log *slog.Logger) *Publisher {
 	interval := time.Duration(cfg.HA.PublishIntervalSeconds) * time.Second
@@ -73,19 +98,23 @@ func NewPublisher(cfg *config.Config, st *store.Store, relay *commands.Relay, lo
 		}, log)
 	}
 	return &Publisher{
-		cfg:        cfg,
-		store:      st,
-		log:        log,
-		entities:   catalog(cfg.Units),
-		relay:      relay,
-		dispatch:   dispatch,
-		interval:   interval,
-		stop:       make(chan struct{}),
-		discovered: map[string]map[string]bool{},
-		announced:  map[string]bool{},
-		covered:    coveredFields(),
-		lastState:  map[string]map[string]any{},
-		sticky:     stickyKeys(cfg.Commands),
+		cfg:            cfg,
+		store:          st,
+		log:            log,
+		entities:       catalog(cfg.Units),
+		relay:          relay,
+		dispatch:       dispatch,
+		interval:       interval,
+		stop:           make(chan struct{}),
+		discovered:     map[string]map[string]bool{},
+		announced:      map[string]bool{},
+		retiredCleared: map[string]bool{},
+		covered:        coveredFields(),
+		lastState:      map[string]map[string]any{},
+		lastStateBytes: map[string][]byte{},
+		lastStateAt:    map[string]time.Time{},
+		lastTrackers:   map[string]map[string][]byte{},
+		sticky:         stickyKeys(cfg.Commands),
 	}
 }
 
@@ -114,7 +143,14 @@ func stickyKeys(cmds config.Commands) []string {
 // showed a plugged-in car's charge port as closed. The last known value is the
 // better answer: the store never forgets a field either, it only stops updating.
 func carryForward(st, prev map[string]any, keys []string) {
+	carryForwardSkip(st, prev, keys, nil)
+}
+
+func carryForwardSkip(st, prev map[string]any, keys []string, skip map[string]bool) {
 	for _, k := range keys {
+		if skip[k] {
+			continue
+		}
 		if _, ok := st[k]; ok {
 			continue
 		}
@@ -142,18 +178,25 @@ func (p *Publisher) Start() error {
 			c.Publish(p.availabilityTopic(), 1, true, payloadAvailable)
 			// Re-announce on every (re)connect so discovery survives a broker restart.
 			p.resetAnnounced()
-			for _, v := range p.effectiveVehicles() {
-				p.ensureAnnounced(v)
-			}
-			p.log.Info("ha discovery published", "broker", p.cfg.HA.Broker)
-			if p.relay != nil {
-				topic := p.cfg.HA.StateTopicBase + "/+/cmd/+/set"
-				if tok := c.Subscribe(topic, 1, p.handleCommand); tok.Wait() && tok.Error() != nil {
-					p.log.Error("command subscribe failed", "topic", topic, "err", tok.Error())
-				} else {
-					p.log.Info("command relay subscribed", "topic", topic)
+			// Run discovery and subscribe off Paho's synchronous connect callback so
+			// a slow or dropping broker never blocks reconnect handling.
+			go func() {
+				if p.relay != nil {
+					topic := p.cfg.HA.StateTopicBase + "/+/cmd/+/set"
+					tok := c.Subscribe(topic, 1, p.handleCommand)
+					if !tok.WaitTimeout(10 * time.Second) {
+						p.log.Error("command subscribe timed out", "topic", topic)
+					} else if tok.Error() != nil {
+						p.log.Error("command subscribe failed", "topic", topic, "err", tok.Error())
+					} else {
+						p.log.Info("command relay subscribed", "topic", topic)
+					}
 				}
-			}
+				for _, v := range p.effectiveVehicles() {
+					p.ensureAnnounced(v)
+				}
+				p.log.Info("ha discovery published", "broker", p.cfg.HA.Broker)
+			}()
 		})
 	if p.cfg.HA.Username != "" {
 		opts.SetUsername(p.cfg.HA.Username)
@@ -239,6 +282,7 @@ func (p *Publisher) resetAnnounced() {
 	p.annRanges = map[string]string{}
 	p.annGen++
 	p.discovered = map[string]map[string]bool{}
+	p.genericKeyOwner = map[string]string{}
 }
 
 // fieldDiscovered reports whether generic discovery has been published for one
@@ -419,30 +463,63 @@ var trackerSpecs = []struct{ topic, latKey, lonKey string }{
 
 // publishTrackers publishes each known GPS position to its own RETAINED topic as
 // {latitude, longitude, gps_accuracy}, so the device_tracker has coordinates that
-// survive reconnects (independent of the 2s non-retained state blob).
-func (p *Publisher) publishTrackers(vin string, st map[string]any) {
+// survive reconnects. Unchanged payloads are skipped; when destination or origin
+// disappears (navigation ended), its retained topic is cleared.
+func (p *Publisher) publishTrackers(vin, pubID string, st map[string]any) {
+	if p.lastTrackers == nil {
+		p.lastTrackers = map[string]map[string][]byte{}
+	}
+	cache := p.lastTrackers[vin]
+	if cache == nil {
+		cache = map[string][]byte{}
+		p.lastTrackers[vin] = cache
+	}
 	for _, t := range trackerSpecs {
+		topic := p.trackerTopic(pubID, t.topic)
+		if !validMQTTTopic(topic) {
+			continue
+		}
 		lat, okLat := st[t.latKey]
 		lon, okLon := st[t.lonKey]
 		if !okLat || !okLon {
+			if t.topic != "location" {
+				// Clear whenever we have not yet cleared in this connection
+				// generation (handles restart/reconnect after navigation ended)
+				// or when transitioning from a non-empty payload to absent.
+				if prev, seen := cache[t.topic]; !seen || len(prev) > 0 {
+					tok := p.client.Publish(topic, 1, true, []byte{})
+					if tok.WaitTimeout(5*time.Second) && tok.Error() == nil {
+						cache[t.topic] = []byte{}
+					}
+				}
+			}
 			continue
 		}
 		payload, err := json.Marshal(map[string]any{"latitude": lat, "longitude": lon, "gps_accuracy": 5})
 		if err != nil {
 			continue
 		}
-		p.client.Publish(p.trackerTopic(vin, t.topic), 1, true, payload) // retained QoS1
+		if bytes.Equal(cache[t.topic], payload) {
+			continue
+		}
+		tok := p.client.Publish(topic, 1, true, payload) // retained QoS1
+		if tok.WaitTimeout(5*time.Second) && tok.Error() == nil {
+			cache[t.topic] = payload
+		}
 	}
 }
 
 // deviceInfo builds the HA device registry block for a vehicle, decoding the model
 // from the VIN and (best-effort) the software version from current telemetry.
 func (p *Publisher) deviceInfo(v config.Vehicle) map[string]any {
-	// identifiers/topics use pubID (name slug by default), keeping the VIN out of
-	// entity_ids. The VIN is still surfaced as serial_number — a value visible in the
-	// device info, not in any entity_id.
-	// Friendly device name. For auto-discovered vehicles (no display_name, or it's
-	// just the VIN) fall back to "Tesla <model>" — never the raw VIN in the name.
+	var snap store.Snapshot
+	if p.store != nil {
+		snap, _ = p.store.Snapshot(v.VIN)
+	}
+	return p.deviceInfoFromSnap(v, snap)
+}
+
+func (p *Publisher) deviceInfoFromSnap(v config.Vehicle, snap store.Snapshot) map[string]any {
 	name := v.DisplayName
 	if name == "" || name == v.VIN {
 		name = "Tesla " + modelFromVIN(v.VIN)
@@ -454,19 +531,36 @@ func (p *Publisher) deviceInfo(v config.Vehicle) map[string]any {
 		"model":         modelFromVIN(v.VIN),
 		"serial_number": v.VIN,
 	}
-	if p.store != nil {
-		if snap, ok := p.store.Snapshot(v.VIN); ok {
-			if fv, ok := snap.Field(store.FieldVersion); ok {
-				if s, ok := fv.Value.(string); ok && s != "" {
-					dev["sw_version"] = s
-				}
-			}
+	if fv, ok := snap.Field(store.FieldVersion); ok {
+		if s, ok := fv.Value.(string); ok && s != "" {
+			dev["sw_version"] = s
 		}
 	}
 	return dev
 }
 
+// validMQTTTopic rejects wildcards and control characters that cause brokers
+// such as Mosquitto to disconnect the publisher (fleet-telemetry#600).
+func validMQTTTopic(topic string) bool {
+	if topic == "" {
+		return false
+	}
+	for i := 0; i < len(topic); i++ {
+		c := topic[i]
+		if c == '+' || c == '#' || c < 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *Publisher) publishState() {
+	if gen := p.generation(); gen != p.lastPubGen {
+		p.lastStateBytes = map[string][]byte{}
+		p.lastStateAt = map[string]time.Time{}
+		p.lastTrackers = map[string]map[string][]byte{}
+		p.lastPubGen = gen
+	}
 	now := p.store.Now()
 	for _, v := range p.effectiveVehicles() {
 		// Announce device-level discovery for any vehicle that appeared on the stream
@@ -477,23 +571,26 @@ func (p *Publisher) publishState() {
 		// Announce generic discovery for any newly-seen, uncovered field before
 		// publishing state, so HA has the entity by the time the value lands.
 		p.discoverNewFields(v, snap)
-		st := buildState(snap, d, p.cfg.Units)
-		carryForward(st, p.lastState[v.VIN], p.sticky)
+		st, explicitUnknown := buildStateWith(snap, d, p.cfg.Units, p.covered)
+		carryForwardSkip(st, p.lastState[v.VIN], p.sticky, explicitUnknown)
 		p.lastState[v.VIN] = st
 		payload, err := json.Marshal(st)
 		if err != nil {
 			p.log.Error("marshal state failed", "vin", v.VIN, "err", err)
 			continue
 		}
-		// Retained QoS0. Without retain, an HA or broker restart leaves every entity
-		// blank until the next tick; with it, HA has values the moment it subscribes.
-		// Retain is only safe BECAUSE of the availability topic above -- a retained
-		// value from a dead gateway would otherwise look current forever. The broker
-		// rewrites one retained message per vehicle per interval, which mosquitto
-		// flushes on its own autosave schedule rather than per publish.
-		p.client.Publish(p.stateTopic(p.pubID(v)), 0, true, payload)
+		pubID := p.pubID(v)
+		stateTopic := p.stateTopic(pubID)
+		if validMQTTTopic(stateTopic) {
+			unchanged := bytes.Equal(p.lastStateBytes[v.VIN], payload)
+			if !unchanged || now.Sub(p.lastStateAt[v.VIN]) >= stateRefreshInterval {
+				p.client.Publish(stateTopic, 0, true, payload)
+				p.lastStateBytes[v.VIN] = payload
+				p.lastStateAt[v.VIN] = now
+			}
+		}
 		// Dedicated retained GPS topics for the device_trackers.
-		p.publishTrackers(p.pubID(v), st)
+		p.publishTrackers(v.VIN, pubID, st)
 	}
 }
 
@@ -501,8 +598,7 @@ func (p *Publisher) publishState() {
 // field present in snap that is not covered by a curated entity and not yet
 // discovered for this VIN. Each field is published exactly once.
 func (p *Publisher) discoverNewFields(v config.Vehicle, snap store.Snapshot) {
-	dev := p.deviceInfo(v)
-	origin := map[string]any{"name": "community-teslafleet"}
+	var dev, origin map[string]any
 	gen := p.generation()
 	for name, fv := range snap.Fields {
 		if p.fieldDiscovered(v.VIN, name) || p.covered[name] {
@@ -521,15 +617,77 @@ func (p *Publisher) discoverNewFields(v config.Vehicle, snap store.Snapshot) {
 		if fv.Value == nil {
 			continue
 		}
+		// Defer discovering a Time field whose first value is 0 (unset): otherwise
+		// it would be locked in as a classless integer before a real epoch arrives.
+		if isTimeField(name) {
+			if f, ok := store.ToFloat(fv.Value); ok && f == 0 {
+				continue
+			}
+		}
+		if dev == nil {
+			dev = p.deviceInfoFromSnap(v, snap)
+			origin = map[string]any{"name": "community-teslafleet"}
+		}
 		component, cfg := p.genericDiscoveryConfig(v, name, fv.Value, dev, origin)
-		topic := fmt.Sprintf("%s/%s/%s/raw_%s/config", p.cfg.HA.DiscoveryPrefix, component, p.pubID(v), name)
+		key := fieldKey(name)
+		// Runtime collision guard: if another distinct raw field already claimed
+		// this normalized key on the same component, fall back to raw_<name> so
+		// neither entity overwrites the other.
+		ownerKey := v.VIN + "|" + component + "|" + key
+		p.annMu.Lock()
+		if p.genericKeyOwner == nil {
+			p.genericKeyOwner = map[string]string{}
+		}
+		if prev, taken := p.genericKeyOwner[ownerKey]; taken && prev != name {
+			p.annMu.Unlock()
+			p.log.Warn("generic discovery key collision; falling back to raw key",
+				"vin", v.VIN, "field", name, "existing", prev, "key", key)
+			key = "raw_" + name
+			cfg["unique_id"] = p.uid(v, key)
+			p.setEntityID(cfg, component, p.pubID(v)+"_"+key)
+		} else {
+			p.genericKeyOwner[ownerKey] = name
+			p.annMu.Unlock()
+		}
+		// Clear any legacy v0.2 raw_<Field> retained topic for fields not covered
+		// by the static enroll.Fields retirement list before publishing the new key.
+		if key != "raw_"+name {
+			rawKey := p.pubID(v) + "|" + component + "|" + name
+			p.annMu.Lock()
+			alreadyCleared := p.rawCleared != nil && p.rawCleared[rawKey]
+			p.annMu.Unlock()
+			if !alreadyCleared {
+				oldTopic := fmt.Sprintf("%s/%s/%s/raw_%s/config", p.cfg.HA.DiscoveryPrefix, component, p.pubID(v), name)
+				if validMQTTTopic(oldTopic) {
+					if tok := p.client.Publish(oldTopic, 1, true, []byte{}); tok.WaitTimeout(5*time.Second) && tok.Error() == nil {
+						p.annMu.Lock()
+						if p.rawCleared == nil {
+							p.rawCleared = map[string]bool{}
+						}
+						p.rawCleared[rawKey] = true
+						p.annMu.Unlock()
+					}
+				}
+			}
+		}
+		topic := fmt.Sprintf("%s/%s/%s/%s/config", p.cfg.HA.DiscoveryPrefix, component, p.pubID(v), key)
+		if !validMQTTTopic(topic) {
+			p.log.Warn("skipping invalid generic discovery topic", "vin", v.VIN, "field", name)
+			p.markFieldDiscoveredIn(gen, v.VIN, name)
+			continue
+		}
 		payload, err := json.Marshal(cfg)
 		if err != nil {
 			p.log.Error("marshal generic discovery failed", "vin", v.VIN, "field", name, "err", err)
 			continue
 		}
 		// Retained QoS1 so HA keeps the entity definition across restarts.
-		if tok := p.client.Publish(topic, 1, true, payload); tok.Wait() && tok.Error() != nil {
+		tok := p.client.Publish(topic, 1, true, payload)
+		if !tok.WaitTimeout(10 * time.Second) {
+			p.log.Error("generic discovery publish timed out", "topic", topic)
+			continue
+		}
+		if tok.Error() != nil {
 			p.log.Error("generic discovery publish failed", "topic", topic, "err", tok.Error())
 			continue
 		}
@@ -539,13 +697,14 @@ func (p *Publisher) discoverNewFields(v config.Vehicle, snap store.Snapshot) {
 }
 
 // genericDiscoveryConfig builds a discovery config for an uncurated telemetry field
-// keyed by its Tesla field name. Bools become binary_sensors; numerics get
+// keyed by its Tesla field name in snake_case. Bools become binary_sensors; numerics get
 // heuristic device_class/unit; everything is entity_category=diagnostic.
 func (p *Publisher) genericDiscoveryConfig(v config.Vehicle, field string, val any, dev, origin map[string]any) (string, map[string]any) {
 	id := p.pubID(v)
+	key := fieldKey(field)
 	c := map[string]any{
-		"name":            humanize(field),
-		"unique_id":       p.uid(v, "raw_"+field),
+		"name":            fieldName(field),
+		"unique_id":       p.uid(v, key),
 		"state_topic":     p.stateTopic(id),
 		"device":          dev,
 		"origin":          origin,
@@ -554,14 +713,29 @@ func (p *Publisher) genericDiscoveryConfig(v config.Vehicle, field string, val a
 	}
 	p.setAvailability(c)
 	if _, ok := val.(bool); ok {
-		p.setEntityID(c, "binary_sensor", id+"_"+field)
+		p.setEntityID(c, "binary_sensor", id+"_"+key)
 		c["payload_on"] = "true"
 		c["payload_off"] = "false"
 		// Absent renders None (unknown); see boolTemplate.
 		c["value_template"] = boolTemplate(field)
 		return "binary_sensor", c
 	}
-	p.setEntityID(c, "sensor", id+"_"+field)
+	p.setEntityID(c, "sensor", id+"_"+key)
+	// A Time field is a moment, whatever else its name says
+	// (TpmsLastSeenPressureTime* is not a pressure): an epoch value, in
+	// seconds or milliseconds, is a timestamp; any other value has no class.
+	// Never attach state_class: measurement to device_class: timestamp.
+	if isTimeField(field) {
+		if f, ok := store.ToFloat(val); ok && f >= 1e9 {
+			c["device_class"] = "timestamp"
+			c["value_template"] = fmt.Sprintf("{%% set t = value_json.%s | default(none) %%}"+
+				"{{ none if t is none or t | float(0) < 1e9 else "+
+				"((t | float / (1000 if t | float >= 1e11 else 1)) | timestamp_custom('%%Y-%%m-%%dT%%H:%%M:%%S+00:00', false)) }}", field)
+			return "sensor", c
+		}
+		c["value_template"] = fmt.Sprintf("{{ value_json.%s | default(none) }}", field)
+		return "sensor", c
+	}
 	// none, not '': see valueTemplate.
 	c["value_template"] = fmt.Sprintf("{{ value_json.%s | default(none) }}", field)
 	// The name heuristic only applies to values that are actually numeric. Enum strings
@@ -580,6 +754,61 @@ func (p *Publisher) genericDiscoveryConfig(v config.Vehicle, field string, val a
 	return "sensor", c
 }
 
+func (p *Publisher) retiredMarkerPath() string {
+	if p.cfg == nil {
+		return ""
+	}
+	if p.cfg.State.SnapshotPath != "" {
+		return filepath.Join(filepath.Dir(p.cfg.State.SnapshotPath), "ha-retired-v030.done")
+	}
+	if p.cfg.Onboard.DataDir != "" {
+		return filepath.Join(p.cfg.Onboard.DataDir, "ha-retired-v030.done")
+	}
+	return ""
+}
+
+func (p *Publisher) loadRetiredCleared() {
+	if p.retiredLoaded {
+		return
+	}
+	p.retiredLoaded = true
+	if p.retiredCleared == nil {
+		p.retiredCleared = map[string]bool{}
+	}
+	path := p.retiredMarkerPath()
+	if path == "" {
+		return
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if id := strings.TrimSpace(line); id != "" {
+			p.retiredCleared[id] = true
+		}
+	}
+}
+
+func (p *Publisher) markRetiredCleared(id string) {
+	if p.retiredCleared == nil {
+		p.retiredCleared = map[string]bool{}
+	}
+	p.retiredCleared[id] = true
+	path := p.retiredMarkerPath()
+	if path == "" {
+		return
+	}
+	var lines []string
+	for k := range p.retiredCleared {
+		lines = append(lines, k)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return
+	}
+	_ = os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+}
+
 // publishVehicleDiscovery publishes one vehicle's retained QoS1 discovery configs
 // (curated entities + optional command entities) and waits on the paho tokens so a
 // failed publish surfaces as an error instead of silently yielding missing HA
@@ -588,6 +817,9 @@ func (p *Publisher) genericDiscoveryConfig(v config.Vehicle, field string, val a
 func (p *Publisher) publishVehicleDiscovery(v config.Vehicle) error {
 	const pubTimeout = 10 * time.Second
 	publish := func(topic string, cfg map[string]any) error {
+		if !validMQTTTopic(topic) {
+			return fmt.Errorf("invalid mqtt topic %q", topic)
+		}
 		payload, err := json.Marshal(cfg)
 		if err != nil {
 			p.log.Error("marshal discovery config failed — skipping", "topic", topic, "err", err)
@@ -603,8 +835,36 @@ func (p *Publisher) publishVehicleDiscovery(v config.Vehicle) error {
 		return nil
 	}
 
+	// Clear retired v0.2 topics once per broker+prefix+car (not on every
+	// reconnect). If a clear fails, log once and still publish the live configs.
+	id := p.pubID(v)
+	rkey := p.cfg.HA.Broker + "|" + p.cfg.HA.DiscoveryPrefix + "|" + id
+	p.loadRetiredCleared()
+	if !p.retiredCleared[rkey] {
+		var clearErr error
+		for _, topic := range retiredTopics(p.cfg.HA.DiscoveryPrefix, id) {
+			tok := p.client.Publish(topic, 1, true, []byte{})
+			if !tok.WaitTimeout(pubTimeout) {
+				clearErr = fmt.Errorf("clear %s timed out", topic)
+				break
+			}
+			if err := tok.Error(); err != nil {
+				clearErr = fmt.Errorf("clear %s: %w", topic, err)
+				break
+			}
+		}
+		if clearErr != nil {
+			p.log.Warn("clearing retired HA discovery topics failed; will retry next announce", "id", id, "err", clearErr)
+		} else {
+			p.markRetiredCleared(rkey)
+		}
+	}
+
+	// Continue publishing remaining entities on failure so one bad topic does
+	// not starve the rest of the catalog or command discovery; return the first
+	// error so ensureAnnounced retries on the next tick.
 	var firstErr error
-	note := func(err error) {
+	recordErr := func(err error) {
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -613,14 +873,14 @@ func (p *Publisher) publishVehicleDiscovery(v config.Vehicle) error {
 	origin := map[string]any{"name": "community-teslafleet"}
 	for _, e := range p.entities {
 		cfg := p.discoveryConfig(v, e, dev, origin)
-		topic := fmt.Sprintf("%s/%s/%s/%s/config", p.cfg.HA.DiscoveryPrefix, e.Component, p.pubID(v), e.Key)
-		note(publish(topic, cfg))
+		topic := fmt.Sprintf("%s/%s/%s/%s/config", p.cfg.HA.DiscoveryPrefix, e.Component, id, e.Key)
+		recordErr(publish(topic, cfg))
 	}
 	if p.relay != nil {
 		for _, ce := range commands.Entities(p.cfg.Commands) {
 			cfg := p.commandDiscoveryConfig(v, ce, dev, origin)
-			topic := fmt.Sprintf("%s/%s/%s/cmd_%s/config", p.cfg.HA.DiscoveryPrefix, ce.Component, p.pubID(v), ce.Key)
-			note(publish(topic, cfg))
+			topic := fmt.Sprintf("%s/%s/%s/cmd_%s/config", p.cfg.HA.DiscoveryPrefix, ce.Component, id, ce.Key)
+			recordErr(publish(topic, cfg))
 		}
 	}
 	return firstErr
@@ -708,7 +968,7 @@ func (p *Publisher) commandDiscoveryConfig(v config.Vehicle, ce commands.Entity,
 		c["payload_off"] = "OFF"
 		if ce.StateKey != "" {
 			c["state_topic"] = state
-			c["value_template"] = fmt.Sprintf("{{ 'ON' if value_json.%s else 'OFF' }}", ce.StateKey)
+			c["value_template"] = fmt.Sprintf("{%% set v = value_json.%s | default(none) %%}{{ none if v is none else ('ON' if v else 'OFF') }}", ce.StateKey)
 		} else {
 			c["optimistic"] = true // write-only: HA assumes the commanded state
 		}
@@ -718,9 +978,9 @@ func (p *Publisher) commandDiscoveryConfig(v config.Vehicle, ce commands.Entity,
 		c["state_locked"] = "LOCKED"
 		c["state_unlocked"] = "UNLOCKED"
 		c["state_topic"] = state
-		// An absent "locked" key used to render UNLOCKED. It renders the
+		// An absent "lock" key used to render UNLOCKED. It renders the
 		// literal None now, which HA shows as unknown.
-		c["value_template"] = "{% set v = value_json.locked | default(none) %}" +
+		c["value_template"] = "{% set v = value_json.lock | default(none) %}" +
 			"{{ none if v is none else ('LOCKED' if v else 'UNLOCKED') }}"
 	case "number":
 		rg := p.numberRange(v.VIN, ce.Key, commands.Range{Min: ce.Min, Max: ce.Max})
@@ -733,7 +993,7 @@ func (p *Publisher) commandDiscoveryConfig(v config.Vehicle, ce commands.Entity,
 		}
 		if ce.StateKey != "" {
 			c["state_topic"] = state
-			c["value_template"] = fmt.Sprintf("{{ value_json.%s | default('') }}", ce.StateKey)
+			c["value_template"] = fmt.Sprintf("{{ value_json.%s | default(none) }}", ce.StateKey)
 		} else {
 			c["optimistic"] = true
 		}
@@ -750,7 +1010,7 @@ func (p *Publisher) commandDiscoveryConfig(v config.Vehicle, ce commands.Entity,
 			c["state_topic"] = state
 			c["state_open"] = "open"
 			c["state_closed"] = "closed"
-			c["value_template"] = fmt.Sprintf("{{ 'open' if value_json.%s else 'closed' }}", ce.StateKey)
+			c["value_template"] = fmt.Sprintf("{%% set v = value_json.%s | default(none) %%}{{ none if v is none else ('open' if v else 'closed') }}", ce.StateKey)
 		} else {
 			c["optimistic"] = true // no state key: HA assumes the commanded state
 		}
@@ -761,12 +1021,12 @@ func (p *Publisher) commandDiscoveryConfig(v config.Vehicle, ce commands.Entity,
 		c["modes"] = []string{"off", "heat_cool"}
 		c["mode_command_topic"] = base + "/climate_mode/set"
 		c["mode_state_topic"] = state
-		c["mode_state_template"] = "{{ 'heat_cool' if value_json.climate_on else 'off' }}"
+		c["mode_state_template"] = "{% set v = value_json.climate_on | default(none) %}{{ none if v is none else ('heat_cool' if v else 'off') }}"
 		c["temperature_command_topic"] = base + "/climate_temp/set"
 		c["temperature_state_topic"] = state
-		c["temperature_state_template"] = "{{ value_json.climate_setpoint | default('') }}"
+		c["temperature_state_template"] = "{{ value_json.climate_setpoint | default(none) }}"
 		c["current_temperature_topic"] = state
-		c["current_temperature_template"] = "{{ value_json.climate_current | default('') }}"
+		c["current_temperature_template"] = "{{ value_json.climate_current | default(none) }}"
 		c["temperature_unit"] = "C"
 		rg := p.numberRange(v.VIN, "climate_temp", commands.Range{Min: 15, Max: 28})
 		c["min_temp"] = rg.Min
@@ -776,7 +1036,7 @@ func (p *Publisher) commandDiscoveryConfig(v config.Vehicle, ce commands.Entity,
 		c["device_class"] = "firmware"
 		c["state_topic"] = state
 		// installed = current Version; latest = available update or current (→ up to date).
-		c["value_template"] = "{{ {'installed_version': value_json.version, 'latest_version': value_json.update_available | default(value_json.version, true)} | tojson }}"
+		c["value_template"] = "{% set v = value_json.version | default(none) %}{{ none if v is none else ({'installed_version': v, 'latest_version': value_json.update_available | default(v, true)} | tojson) }}"
 		c["payload_install"] = "INSTALL"
 	case "text":
 		c["optimistic"] = true // the typed value is sent as the command payload
@@ -807,6 +1067,9 @@ func (p *Publisher) discoveryConfig(v config.Vehicle, e entity, dev, origin map[
 	}
 	if e.Category != "" {
 		c["entity_category"] = e.Category
+	}
+	if e.Disabled {
+		c["enabled_by_default"] = false
 	}
 	if e.Precision >= 0 {
 		c["suggested_display_precision"] = e.Precision

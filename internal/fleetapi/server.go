@@ -170,13 +170,35 @@ func (s *Server) handleEnroll(w http.ResponseWriter, _ *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, "enroll_file_unreadable")
 		return
 	}
-	if err := s.relay.Enroll(payload); err != nil {
+	res, err := s.relay.EnrollDetail(payload)
+	if err != nil {
 		s.log.Error("enroll failed", "path", s.enrollFile, "err", err)
 		s.writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	s.log.Info("enroll succeeded", "path", s.enrollFile)
-	s.writeResponse(w, map[string]any{"enrolled": true})
+	if res.Updated == nil {
+		s.log.Warn("enroll returned unrecognized response", "path", s.enrollFile, "raw", res.Raw)
+		s.writeError(w, http.StatusBadGateway, "unrecognized enroll response: "+res.Raw)
+		return
+	}
+	if *res.Updated == 0 {
+		msg := "updated 0 vehicles"
+		if sk := res.SkippedSummary(); len(sk) > 0 {
+			msg += "; skipped: " + strings.Join(sk, ", ")
+		}
+		s.log.Error("enroll skipped all vehicles", "path", s.enrollFile, "detail", msg)
+		s.writeError(w, http.StatusBadGateway, msg)
+		return
+	}
+	s.log.Info("enroll succeeded", "path", s.enrollFile, "updated", *res.Updated, "skipped", res.SkippedSummary())
+	out := map[string]any{
+		"enrolled":         true,
+		"updated_vehicles": *res.Updated,
+	}
+	if len(res.Skipped) > 0 {
+		out["skipped_vehicles"] = res.Skipped
+	}
+	s.writeResponse(w, out)
 }
 
 // Health is the readiness verdict served by /healthz.
@@ -254,7 +276,10 @@ func (s *Server) health() Health {
 	for _, v := range s.effectiveVehicles() {
 		h.VehiclesKnown++
 		snap, _ := s.store.Snapshot(v.VIN)
-		if snap.Connectivity != "online" {
+		// Follow derived state rather than raw Connectivity alone: when
+		// report_asleep_when_idle is on (e.g. Sentry keeping the modem up), an
+		// idle car is intentionally asleep and should not trip a 503 stall.
+		if store.Derive(snap, s.cfg.State, now).State != "online" {
 			continue
 		}
 		h.VehiclesOnline++
@@ -279,10 +304,17 @@ func (s *Server) health() Health {
 		// Freshness threshold disabled by config; the link check is all we have.
 	case h.VehiclesStale > 0:
 		h.Status = "degraded"
-		h.Reason = fmt.Sprintf("%d of %d online vehicle(s) have no telemetry within %ds (first: %s)",
-			h.VehiclesStale, h.VehiclesOnline, stale, staleVIN)
+		h.Reason = fmt.Sprintf("%d of %d online vehicle(s) have no telemetry within %ds (first: ...%s)",
+			h.VehiclesStale, h.VehiclesOnline, stale, vinTail(staleVIN))
 	}
 	return h
+}
+
+func vinTail(vin string) string {
+	if len(vin) <= 4 {
+		return vin
+	}
+	return vin[len(vin)-4:]
 }
 
 // handleHealthz serves real readiness: 200 when ingest is demonstrably working

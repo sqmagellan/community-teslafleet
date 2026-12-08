@@ -185,31 +185,28 @@ func HvacOn(v any) (bool, bool) {
 }
 
 // GearString normalizes a decoded Gear value to "P"/"D"/"R"/"N" or "".
-// Handles plain ("D"), prefixed ("ShiftStateD") and numeric encodings.
+// Handles plain ("D"), prefixed ("ShiftStateD", "DriveStateR"), and numeric
+// fleet-telemetry v0.9.5 ShiftState proto values (2=P, 3=R, 4=N, 5=D).
+// Unknown, Invalid, and SNA return "".
 func GearString(v any) string {
 	s := strings.ToUpper(strings.TrimSpace(asString(v)))
 	if s == "" {
 		return ""
 	}
+	s = strings.TrimPrefix(s, "SHIFTSTATE")
+	s = strings.TrimPrefix(s, "DRIVESTATE")
 	switch s {
 	case "P", "D", "R", "N":
 		return s
-	}
-	// e.g. SHIFTSTATED / DRIVESTATER -> take trailing P/D/R/N
-	last := s[len(s)-1:]
-	switch last {
-	case "P", "D", "R", "N":
-		return last
-	}
-	// numeric enum fallback (Tesla ShiftState: 0/Invalid,1 P,2 R,3 N,4 D ... varies)
-	switch s {
-	case "1":
-		return "P"
+	// fleet-telemetry protos/vehicle_data.proto enum ShiftState:
+	// 0=Unknown, 1=Invalid, 2=P, 3=R, 4=N, 5=D, 6=SNA.
 	case "2":
-		return "R"
+		return "P"
 	case "3":
-		return "N"
+		return "R"
 	case "4":
+		return "N"
+	case "5":
 		return "D"
 	}
 	return ""

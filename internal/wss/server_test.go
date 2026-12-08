@@ -75,3 +75,36 @@ func TestBuildCSV_SpeedBackstopSendsD(t *testing.T) {
 		t.Errorf("shift_state=%q speed=%q, want D and 31", parts[9], parts[1])
 	}
 }
+
+// Residual DC power when not actively charging must not report negative charging power,
+// and driving power from PackVoltage * PackCurrent must match vehicledata.DrivePower.
+func TestBuildCSV_PowerFollowsChargingAndDrivePower(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	units := config.Units{RangeInput: "mi", SpeedInput: "mph", OdometerInput: "mi"}
+
+	// Parked with residual DC power (not charging) -> power must be 0.
+	parked := store.Snapshot{
+		VIN: "V",
+		Fields: map[string]store.FieldValue{
+			store.FieldDCChargingPower: {Value: float64(0.4)},
+		},
+	}
+	parts := strings.Split(buildCSV(parked, store.Derived{State: "online", Charging: false}, units, now), ",")
+	if parts[8] != "0" {
+		t.Errorf("parked residual DC power = %q, want 0", parts[8])
+	}
+
+	// Driving with pack voltage/current -> DrivePower in kW.
+	driving := store.Snapshot{
+		VIN: "V",
+		Fields: map[string]store.FieldValue{
+			store.FieldGear:        {Value: "D"},
+			store.FieldPackVoltage: {Value: float64(400)},
+			store.FieldPackCurrent: {Value: float64(-50)}, // discharge = +20 kW
+		},
+	}
+	parts = strings.Split(buildCSV(driving, store.Derived{State: "online", Driving: true}, units, now), ",")
+	if parts[8] != "20" {
+		t.Errorf("driving pack power = %q, want 20", parts[8])
+	}
+}

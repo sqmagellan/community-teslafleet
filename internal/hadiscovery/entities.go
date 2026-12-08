@@ -6,6 +6,7 @@ import (
 	"unicode"
 
 	"github.com/LasseLegarth/community-teslafleet/internal/config"
+	"github.com/LasseLegarth/community-teslafleet/internal/enroll"
 	"github.com/LasseLegarth/community-teslafleet/internal/store"
 	"github.com/LasseLegarth/community-teslafleet/internal/vehicledata"
 )
@@ -19,19 +20,65 @@ import (
 // They share unit resolution via the Units.System so the displayed unit and the
 // converted value can never drift.
 type entity struct {
-	Component   string // sensor | binary_sensor | device_tracker
-	Key         string // object_id suffix and value_json key
-	Name        string
-	DeviceClass string
-	Unit        string
-	StateClass  string
-	Category    string   // "" | "diagnostic"
-	Precision   int      // suggested_display_precision; -1 = unset
-	Options     []string // enum options (device_class enum)
-	PayloadOn    string // binary_sensor
+	Component    string // sensor | binary_sensor | device_tracker
+	Key          string // object_id suffix and value_json key
+	Name         string
+	DeviceClass  string
+	Unit         string
+	StateClass   string
+	Category     string   // "" | "diagnostic"
+	Precision    int      // suggested_display_precision; -1 = unset
+	Options      []string // enum options (device_class enum)
+	PayloadOn    string   // binary_sensor
 	PayloadOff   string
 	ValueTmpl    string // overrides default {{ value_json.<Key> }}
 	TrackerTopic string // device_tracker: dedicated retained GPS topic suffix
+
+	// Disabled publishes enabled_by_default false: a raw value kept beside the
+	// curated entity for the same fact.
+	Disabled bool
+}
+
+// disabledByDefault are the raw values kept beside the curated entity for the
+// same fact: diagnostic, and off until someone enables them.
+var disabledByDefault = map[string]bool{
+	"soc_raw":           true, // battery_level
+	"charge_state_raw":  true, // charging_state
+	"sentry_mode_state": true, // sentry_mode
+}
+
+// retired are the curated entities this gateway no longer publishes. Their
+// discovery topics are cleared once per install, so Home Assistant deletes
+// the entities and the broker forgets the configs. Never reuse one.
+// binary_sensor.online is deliberately kept.
+var retired = []struct{ component, key string }{
+	{"binary_sensor", "locked"},         // now lock
+	{"binary_sensor", "sentry"},         // now sentry_mode
+	{"sensor", "sentry_mode"},           // now sentry_mode_state
+	{"binary_sensor", "plugged_in"},     // now charge_cable
+	{"binary_sensor", "driver_present"}, // now driver_seat
+	{"binary_sensor", "charging"},       // sensor charging_state says it
+	{"binary_sensor", "at_home"},        // HA's zone defines home
+}
+
+// retiredTopics lists every discovery topic to clear for one car: the retired
+// curated entities, and the raw_<Field> topics uncurated generic entities used
+// before they were keyed like curated ones.
+func retiredTopics(prefix, id string) []string {
+	covered := coveredFields()
+	var out []string
+	for _, r := range retired {
+		out = append(out, prefix+"/"+r.component+"/"+id+"/"+r.key+"/config")
+	}
+	for _, f := range enroll.Fields {
+		if covered[f] {
+			continue
+		}
+		for _, c := range []string{"sensor", "binary_sensor"} {
+			out = append(out, prefix+"/"+c+"/"+id+"/raw_"+f+"/config")
+		}
+	}
+	return out
 }
 
 const unset = -1
@@ -120,9 +167,8 @@ type boolItem struct {
 }
 
 var boolItems = []boolItem{
-	{store.FieldLocked, "locked", "Locked", "lock", "", true},
-	{store.FieldDriverSeatOccupied, "driver_present", "Driver present", "occupancy", "", false},
-	{store.FieldLocatedAtHome, "at_home", "At home", "", "", false},
+	{store.FieldLocked, "lock", "Lock", "lock", "", true},
+	{store.FieldDriverSeatOccupied, "driver_seat", "Driver seat", "occupancy", "", false},
 }
 
 // enumItem is a curated string-enum field. norm normalizes the raw stream value to
@@ -141,7 +187,7 @@ var enumItems = []enumItem{
 	{store.FieldChargeState, "charging_state", "Charging state", "", nil, func(v any) string { return store.ChargeStateString(v) }},
 	{store.FieldChargeStateRaw, "charge_state_raw", "Charge state (raw)", "diagnostic", nil, func(v any) string { return normalizeEnum(asStr(v)) }},
 	{store.FieldCenterDisplay, "display_state", "Display state", "diagnostic", nil, func(v any) string { return normalizeEnum(asStr(v)) }},
-	{store.FieldSentryMode, "sentry_mode", "Sentry mode", "", nil, func(v any) string { return normalizeEnum(asStr(v)) }},
+	{store.FieldSentryMode, "sentry_mode_state", "Sentry mode state", "diagnostic", nil, func(v any) string { return normalizeEnum(asStr(v)) }},
 }
 
 // doorPositions / windowPositions / tpmsPositions drive composite splitting.
@@ -178,10 +224,9 @@ func catalog(units config.Units) []entity {
 	es = append(es,
 		entity{Component: "sensor", Key: "state", Name: "State", Precision: unset},
 		entity{Component: "binary_sensor", Key: "online", Name: "Online", DeviceClass: "connectivity", PayloadOn: "true", PayloadOff: "false", Precision: unset},
-		entity{Component: "binary_sensor", Key: "charging", Name: "Charging", DeviceClass: "battery_charging", PayloadOn: "true", PayloadOff: "false", Precision: unset},
-		entity{Component: "binary_sensor", Key: "plugged_in", Name: "Plugged in", DeviceClass: "plug", PayloadOn: "true", PayloadOff: "false", Precision: unset},
+		entity{Component: "binary_sensor", Key: "charge_cable", Name: "Charge cable", DeviceClass: "plug", PayloadOn: "true", PayloadOff: "false", Precision: unset},
 		entity{Component: "binary_sensor", Key: "doors", Name: "Doors", DeviceClass: "door", PayloadOn: "true", PayloadOff: "false", Precision: unset},
-		entity{Component: "binary_sensor", Key: "sentry", Name: "Sentry", PayloadOn: "true", PayloadOff: "false", Precision: unset},
+		entity{Component: "binary_sensor", Key: "sentry_mode", Name: "Sentry mode", PayloadOn: "true", PayloadOff: "false", Precision: unset},
 		entity{Component: "sensor", Key: "charger_power", Name: "Charger power", DeviceClass: "power", Unit: "kW", StateClass: "measurement", Precision: 1},
 		entity{Component: "sensor", Key: "power", Name: "Power", DeviceClass: "power", Unit: "kW", StateClass: "measurement", Precision: 1},
 		entity{Component: "sensor", Key: "version", Name: "Software version", Category: "diagnostic", Precision: unset},
@@ -245,20 +290,32 @@ func catalog(units config.Units) []entity {
 		entity{Component: "device_tracker", Key: "destination", Name: "Destination", TrackerTopic: "destination", Precision: unset},
 		entity{Component: "device_tracker", Key: "origin", Name: "Origin", Category: "diagnostic", TrackerTopic: "origin", Precision: unset},
 	)
+	for i := range es {
+		es[i].Disabled = disabledByDefault[es[i].Key]
+	}
 	return es
 }
 
 // buildState produces the JSON payload published to the shared state topic. Keys
 // must match catalog entity keys plus device_tracker attribute fields.
 func buildState(snap store.Snapshot, d store.Derived, units config.Units) map[string]any {
+	st, _ := buildStateWith(snap, d, units, coveredFields())
+	return st
+}
+
+// buildStateWith is buildState using a precomputed covered-field set, and also
+// returns keys that were explicitly reported as unknown (so carryForward will
+// not resurrect a stale value over an explicit unknown).
+func buildStateWith(snap store.Snapshot, d store.Derived, units config.Units, covered map[string]bool) (map[string]any, map[string]bool) {
 	sys := units.System
 	// "online" follows the State sensor. It used to be true for anything but
 	// offline, so a sleeping car showed as online.
 	s := map[string]any{
 		"state":    d.State,
 		"online":   d.State == "online",
-		"charging": d.Charging,
+		"charging": d.Charging, // the command relay's charging switch
 	}
+	var explicitUnknown map[string]bool
 
 	// Curated numerics with quantity conversion.
 	for _, n := range numItems {
@@ -303,9 +360,14 @@ func buildState(snap store.Snapshot, d store.Derived, units config.Units) map[st
 		s["speed"] = 0
 	}
 
-	// Charger power: max(AC, DC).
+	// Charger power: max(AC, DC), zeroed when not charging so a residual
+	// DCChargingPower (~0.099 kW) does not show 0.1 kW while parked.
 	if p, ok := snap.ChargerPower(); ok {
-		s["charger_power"] = roundP(p, 1)
+		if d.Charging {
+			s["charger_power"] = roundP(p, 1)
+		} else {
+			s["charger_power"] = 0
+		}
 	}
 	// Drive/regen power, derived from battery pack: V × A → kW (no direct signal).
 	// PackCurrent decays to a small residual when idle (never a clean 0), so only
@@ -344,10 +406,17 @@ func buildState(snap store.Snapshot, d store.Derived, units config.Units) map[st
 
 	// Climate on/off + sentry bool (used by the climate entity + sentry switch).
 	if fv, ok := snap.Field(store.FieldIsClimateOn); ok {
-		s["climate_on"] = hvacOn(fv.Value)
+		if on, valid := store.HvacOn(fv.Value); valid {
+			s["climate_on"] = on
+		} else {
+			if explicitUnknown == nil {
+				explicitUnknown = map[string]bool{}
+			}
+			explicitUnknown["climate_on"] = true
+		}
 	}
 	if fv, ok := snap.Field(store.FieldSentryMode); ok {
-		s["sentry"] = store.SentryEnabled(fv.Value)
+		s["sentry_mode"] = store.SentryEnabled(fv.Value)
 	}
 	// Climate entity current + target, in raw °C (the climate entity declares unit C).
 	if v, ok := snap.Num(store.FieldInsideTemp); ok {
@@ -360,11 +429,11 @@ func buildState(snap store.Snapshot, d store.Derived, units config.Units) map[st
 	if b, ok := snap.Bool(store.FieldChargePortDoorOpen); ok {
 		s["charge_port"] = b
 	}
-	// Plugged in: cable present or charge-port latch engaged. With no latch
+	// Charge cable: cable present or charge-port latch engaged. With no latch
 	// reading at all the key is left out, so HA shows unknown rather than a
 	// confident "unplugged".
 	if fv, ok := snap.Field(store.FieldChargePortLatch); ok && fv.Value != nil {
-		s["plugged_in"] = pluggedIn(snap)
+		s["charge_cable"] = pluggedIn(snap)
 	}
 
 	// Doors composite + aggregate.
@@ -386,19 +455,33 @@ func buildState(snap store.Snapshot, d store.Derived, units config.Units) map[st
 		}
 	}
 	// Windows composite + aggregate (enum "WindowStateClosed" → open=false).
+	// Invalid/Unknown values are ignored rather than reported as open, and if
+	// every reported window is invalid/unknown the sticky aggregate is explicitly
+	// marked unknown instead of carrying forward a stale "open" state.
 	{
 		anyOpen := false
 		haveWindow := false
+		sawInvalidWindow := false
 		for _, w := range windowPositions {
 			if str := snap.Str(w.field); str != "" {
+				low := strings.ToLower(str)
+				if strings.Contains(low, "invalid") || strings.Contains(low, "unknown") {
+					sawInvalidWindow = true
+					continue
+				}
 				haveWindow = true
-				open := !strings.Contains(strings.ToLower(str), "closed")
+				open := !strings.Contains(low, "closed")
 				s[w.key] = open
 				anyOpen = anyOpen || open
 			}
 		}
 		if haveWindow {
 			s["windows"] = anyOpen
+		} else if sawInvalidWindow {
+			if explicitUnknown == nil {
+				explicitUnknown = map[string]bool{}
+			}
+			explicitUnknown["windows"] = true
 		}
 	}
 	// TPMS warnings composite.
@@ -447,7 +530,6 @@ func buildState(snap store.Snapshot, d store.Derived, units config.Units) map[st
 	// Generic pass: expose every remaining streamed field under its Tesla field
 	// name so dynamic per-field discovery (diagnostic) can render it. Skip fields
 	// already covered above and the dict fields whose sub-values are exposed.
-	covered := coveredFields()
 	for name, fv := range snap.Fields {
 		if covered[name] {
 			continue
@@ -462,18 +544,7 @@ func buildState(snap store.Snapshot, d store.Derived, units config.Units) map[st
 		}
 		s[name] = val
 	}
-	return s
-}
-
-// hvacOn maps an HvacPower enum ("HvacPowerStateOn"/"...Off") or bool to on/off.
-//
-// Delegates to store.HvacOn so the HA entity and the emulated vehicle_data's
-// climate_state.is_climate_on can never disagree about the same enum. An
-// unclassifiable value reads as off here because a binary_sensor has no third
-// state; the vehicle_data mapper omits the key instead.
-func hvacOn(v any) bool {
-	on, _ := store.HvacOn(v)
-	return on
+	return s, explicitUnknown
 }
 
 // pluggedIn derives whether a charge cable is connected.
@@ -544,24 +615,25 @@ const maxHAStateLen = 255
 // generic per-field discovery skips them.
 func coveredFields() map[string]bool {
 	m := map[string]bool{
-		store.FieldVehicleSpeed:      true, // speed
-		store.FieldACChargingPower:   true, // charger_power
-		store.FieldDCChargingPower:   true, // charger_power
-		store.FieldIsClimateOn:       true, // climate_on
-		store.FieldSentryMode:        true, // sentry / sentry_mode
-		store.FieldChargePortDoorOpen: true, // charge_port cover
-		store.FieldChargePortLatch:    true, // plugged_in
-		store.FieldChargingCableType:  true, // plugged_in
-		store.FieldHvacLeftTempReq:    true, // climate setpoint
-		store.FieldDoorState:         true, // doors composite
-		store.FieldTpmsHardWarnings:  true, // tpms warnings composite
-		store.FieldTpmsSoftWarnings:  true, // tpms warnings composite
-		store.FieldVersion:           true, // version + device sw_version
-		store.FieldDestinationName:   true, // destination_name
-		store.FieldLocation:          true, // device_tracker
+		store.FieldVehicleSpeed:        true, // speed
+		store.FieldACChargingPower:     true, // charger_power
+		store.FieldDCChargingPower:     true, // charger_power
+		store.FieldIsClimateOn:         true, // climate_on
+		store.FieldSentryMode:          true, // sentry_mode / sentry_mode_state
+		store.FieldLocatedAtHome:       true, // not published: HA's zone defines home
+		store.FieldChargePortDoorOpen:  true, // charge_port cover
+		store.FieldChargePortLatch:     true, // charge_cable
+		store.FieldChargingCableType:   true, // charge_cable
+		store.FieldHvacLeftTempReq:     true, // climate setpoint
+		store.FieldDoorState:           true, // doors composite
+		store.FieldTpmsHardWarnings:    true, // tpms warnings composite
+		store.FieldTpmsSoftWarnings:    true, // tpms warnings composite
+		store.FieldVersion:             true, // version + device sw_version
+		store.FieldDestinationName:     true, // destination_name
+		store.FieldLocation:            true, // device_tracker
 		store.FieldDestinationLocation: true, // device_tracker
-		store.FieldOriginLocation:    true, // device_tracker
-		"RouteLine":                  true, // encoded nav polyline — not a useful sensor, and >255 chars while navigating (exceeds HA's state length limit)
+		store.FieldOriginLocation:      true, // device_tracker
+		"RouteLine":                    true, // encoded nav polyline — not a useful sensor, and >255 chars while navigating (exceeds HA's state length limit)
 	}
 	for _, n := range numItems {
 		m[n.field] = true
@@ -600,6 +672,10 @@ func modelFromVIN(vin string) string {
 		return "Model X"
 	case 'Y':
 		return "Model Y"
+	case 'C':
+		return "Cybertruck"
+	case 'R':
+		return "Roadster"
 	}
 	return "Tesla"
 }
@@ -623,6 +699,38 @@ func normalizeEnum(s string) string {
 		return s[i+5:]
 	}
 	return s
+}
+
+// fieldKey is the entity key of a Tesla field with no curated entity: its
+// words in snake_case, ChargeEnableRequest -> charge_enable_request.
+func fieldKey(field string) string {
+	return strings.ToLower(strings.ReplaceAll(humanize(field), " ", "_"))
+}
+
+// acronyms are written in capitals in every derived name, whatever casing the
+// Tesla field used (Bms and BMS, Hvac, Gps, Tpms, Di). The wheel positions
+// FL, FR, RL and RR are codes too, like F, R, TF and TR that Tesla already
+// writes in capitals.
+var acronyms = map[string]bool{
+	"AC": true, "DC": true, "DCDC": true, "BMS": true, "GPS": true,
+	"HVAC": true, "HVIL": true, "TPMS": true, "DI": true,
+	"FL": true, "FR": true, "RL": true, "RR": true,
+}
+
+// fieldName is the same words in sentence case. An acronym, or a word Tesla
+// wrote all in capitals (F, TF), is in capitals; the rest are lowercase after
+// the first.
+func fieldName(field string) string {
+	words := strings.Fields(humanize(field))
+	for i, w := range words {
+		switch up := strings.ToUpper(w); {
+		case acronyms[up]:
+			words[i] = up
+		case i > 0 && w != up:
+			words[i] = strings.ToLower(w)
+		}
+	}
+	return strings.Join(words, " ")
 }
 
 // humanize converts a Tesla CamelCase telemetry field name into spaced words,
@@ -666,11 +774,37 @@ func humanize(name string) string {
 	return b.String()
 }
 
+// isTimeField reports whether a field represents a moment (word "Time" in the
+// field name, e.g. TpmsLastSeenPressureTimeFl, or RouteLastUpdated).
+func isTimeField(field string) bool {
+	if field == "RouteLastUpdated" {
+		return true
+	}
+	for _, w := range strings.Fields(humanize(field)) {
+		if w == "Time" {
+			return true
+		}
+	}
+	return false
+}
+
 // genericClassUnit applies best-effort device_class + unit heuristics by field name
 // for the diagnostic long tail. The display system only affects the few converted
-// quantities, which are all curated, so generic distance/speed stay unit-less here.
+// quantities, which are all curated, so generic distance/speed stay in the unit
+// the car reports and Home Assistant converts them to its unit system.
 func genericClassUnit(name string) (deviceClass, unit string) {
+	// Num* fields (NumBrickVoltageMax/Min, NumModuleTempMax/Min) are brick or
+	// module index numbers, not voltages or temperatures.
+	if strings.HasPrefix(name, "Num") {
+		return "", ""
+	}
 	switch {
+	// A unit word in the name decides first: CurrentLimitMph is a speed, not
+	// a current.
+	case strings.Contains(name, "Mph"):
+		return "speed", "mph"
+	case strings.Contains(name, "Miles"):
+		return "distance", "mi"
 	case strings.Contains(name, "Temp"):
 		return "temperature", "°C"
 	case strings.Contains(name, "Voltage"), strings.HasPrefix(name, "DiVBat"):

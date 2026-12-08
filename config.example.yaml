@@ -27,11 +27,12 @@ ha:
   state_topic_base: "tgw"
 
 # The units your car streams. vehicle_data for TeslaMate is always in miles,
-# so these must be right. Check once against the Tesla app.
+# so these must be right. Tesla fleet-telemetry streams miles/mph by default.
 units:
-  range_input: "km"      # km | mi
-  speed_input: "kmh"     # kmh | mph
-  odometer_input: "km"   # km | mi
+  system: "metric"       # metric | imperial (Home Assistant display units)
+  range_input: "mi"      # km | mi
+  speed_input: "mph"     # kmh | mph
+  odometer_input: "mi"   # km | mi
 
 # Commands from Home Assistant, signed by the vehicle-command proxy. Requires
 # ha.enabled and a refresh token with the vehicle_cmds scope. The gateway keeps
@@ -52,7 +53,7 @@ commands:
 
 state:
   stale_after_seconds: 660       # no telemetry this long: may report asleep
-  online_grace_seconds: 60
+  online_grace_seconds: 300
   report_asleep_when_idle: false # true reports asleep when idle, even if Sentry keeps the modem online
 
 log_level: "info"        # debug | info | warn | error

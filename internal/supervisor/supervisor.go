@@ -102,34 +102,44 @@ func (s *Supervisor) runOnce(ctx context.Context, p Process) error {
 	cmd := exec.Command(p.Path, p.Args...)
 	cmd.Env = append(childEnv(os.Environ()), p.Env...)
 	cmd.Dir = p.Dir
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return err
-	}
+	// Put each child in its own process group so shutdown terminates any
+	// grandchildren too, and bound I/O drain after exit with WaitDelay.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = 2 * time.Second
+	prOut, pwOut := io.Pipe()
+	prErr, pwErr := io.Pipe()
+	cmd.Stdout = pwOut
+	cmd.Stderr = pwErr
 	if err := cmd.Start(); err != nil {
+		_ = pwOut.Close()
+		_ = prOut.Close()
+		_ = pwErr.Close()
+		_ = prErr.Close()
 		return err
 	}
 	s.log.Info("supervised process started", "name", p.Name, "pid", cmd.Process.Pid)
 
 	var outWG sync.WaitGroup
 	outWG.Add(2)
-	go func() { defer outWG.Done(); s.pipe(p.Name, stdout) }()
-	go func() { defer outWG.Done(); s.pipe(p.Name, stderr) }()
+	go func() { defer outWG.Done(); s.pipe(p.Name, prOut) }()
+	go func() { defer outWG.Done(); s.pipe(p.Name, prErr) }()
 
 	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	go func() {
+		err := cmd.Wait()
+		_ = pwOut.Close()
+		_ = pwErr.Close()
+		done <- err
+	}()
 
 	select {
 	case err := <-done:
 		outWG.Wait()
 		return err
 	case <-ctx.Done():
-		s.terminate(cmd)
+		stopKill := s.terminate(cmd)
 		err := <-done
+		stopKill()
 		outWG.Wait()
 		return err
 	}
@@ -151,17 +161,19 @@ func childEnv(env []string) []string {
 	return out
 }
 
-// terminate asks the process to stop (SIGTERM) and force-kills it if it overstays
-// the grace period. It does not call Wait — the caller drains the done channel.
-func (s *Supervisor) terminate(cmd *exec.Cmd) {
+// terminate asks the process group to stop (SIGTERM) and force-kills it if it
+// overstays the grace period. The returned function cancels the SIGKILL timer
+// once the child has exited, avoiding signaling a recycled PID.
+func (s *Supervisor) terminate(cmd *exec.Cmd) func() {
 	if cmd.Process == nil {
-		return
+		return func() {}
 	}
-	_ = cmd.Process.Signal(syscall.SIGTERM)
-	go func() {
-		time.Sleep(termGrace)
-		_ = cmd.Process.Kill() // no-op once the process has already exited
-	}()
+	pid := cmd.Process.Pid
+	_ = syscall.Kill(-pid, syscall.SIGTERM)
+	t := time.AfterFunc(termGrace, func() {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	})
+	return func() { t.Stop() }
 }
 
 // pipe forwards a child's output stream to the gateway log, one line per record.
