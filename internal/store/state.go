@@ -72,10 +72,13 @@ func isDriving(s Snapshot, now time.Time) bool {
 	// Backstop: the car sometimes never sends Gear D. On 2026-10-25 a car woken
 	// by a climate command reported P and then drove 3 miles with Gear still P,
 	// while VehicleSpeed and Location streamed; TeslaMate saw a parked car and
-	// missed the drive. So a real speed reading that arrived AFTER the last gear
-	// reading also counts. A P sent after it (the car parking) still wins, and
-	// so does an explicit charging verdict.
-	if s.MovingAt.IsZero() || (hasGear && !s.MovingAt.After(g.UpdatedAt)) || isCharging(s) {
+	// missed the drive. So a real speed reading that arrived AFTER the gear
+	// took its current value also counts. A gear CHANGE after it (the car
+	// parking) still wins, and so does an explicit charging verdict. The same P
+	// sent again does not: a car enrolled with resend_interval_seconds on Gear
+	// re-sends the value it holds, and a stuck P re-sent mid-drive must not end
+	// the drive (2026-12-08).
+	if s.MovingAt.IsZero() || (hasGear && !s.MovingAt.After(g.Since())) || isCharging(s) {
 		return false
 	}
 	if now.Sub(s.MovingAt) <= movingHold {
@@ -85,9 +88,11 @@ func isDriving(s Snapshot, now time.Time) bool {
 	// longer than the hold. While the last speed is still a moving one and the
 	// car is still streaming something, it is still driving. Stopping always
 	// passes through a reading below movingSpeed, and a car that drops off the
-	// network stops refreshing LastV.
+	// network stops refreshing LastV. Something must still be CHANGING
+	// (LastChange): a Gear P the car re-sends unchanged every 30 s while parked
+	// must not keep a drive alive whose low-speed reading was lost.
 	sp, ok := s.Num(FieldVehicleSpeed)
-	return ok && sp >= movingSpeed && !s.LastV.IsZero() && now.Sub(s.LastV) <= movingHold
+	return ok && sp >= movingSpeed && !s.LastChange.IsZero() && now.Sub(s.LastChange) <= movingHold
 }
 
 func isMovingGear(g string) bool {

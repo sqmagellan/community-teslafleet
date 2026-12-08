@@ -475,7 +475,8 @@ func (s *Server) handleDebug(w http.ResponseWriter, r *http.Request) {
 		d := store.Derive(snap, s.cfg.State, now)
 		fields := map[string]any{}
 		for name, fv := range snap.Fields {
-			fields[name] = map[string]any{"value": fv.Value, "age_s": int(now.Sub(fv.UpdatedAt).Seconds()), "count": fv.Count}
+			fields[name] = map[string]any{"value": fv.Value, "age_s": int(now.Sub(fv.UpdatedAt).Seconds()),
+				"changed_age_s": int(now.Sub(fv.Since()).Seconds()), "count": fv.Count}
 		}
 		// Explicit last-ingest timestamp per vehicle. Without it, the only way to
 		// tell whether this vehicle's state is still moving is to diff successive

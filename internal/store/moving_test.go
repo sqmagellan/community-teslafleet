@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -34,6 +35,12 @@ func TestIsDriving_SpeedBackstop(t *testing.T) {
 		{"steady speed past the hold, still streaming: driving", []step{{0, FieldGear, "P"}, {10 * time.Second, FieldVehicleSpeed, 62.0}, {5 * time.Minute, FieldLocation, map[string]any{"latitude": 1.0, "longitude": 2.0}}}, 5*time.Minute + 10*time.Second, true},
 		{"steady speed past the hold, stream silent: not driving", []step{{0, FieldGear, "P"}, {10 * time.Second, FieldVehicleSpeed, 62.0}}, 10*time.Second + movingHold + time.Second, false},
 		{"parked without a new P: driving only until the hold ends", []step{{0, FieldGear, "P"}, {10 * time.Second, FieldVehicleSpeed, 25.0}, {20 * time.Second, FieldVehicleSpeed, 0.621}, {3 * time.Minute, FieldLocation, map[string]any{"latitude": 1.0, "longitude": 2.0}}}, 3*time.Minute + 5*time.Second, false},
+		{"stuck P re-sent mid-drive: still driving", []step{{0, FieldGear, "ShiftStateP"}, {10 * time.Second, FieldVehicleSpeed, 62.0}, {40 * time.Second, FieldGear, "ShiftStateP"}}, 50 * time.Second, true},
+		{"stuck P re-sent at steady speed past the hold, location moving: still driving", []step{{0, FieldGear, "ShiftStateP"}, {10 * time.Second, FieldVehicleSpeed, 62.0}, {2*time.Minute + 50*time.Second, FieldLocation, map[string]any{"latitude": 1.0, "longitude": 2.0}}, {3 * time.Minute, FieldGear, "ShiftStateP"}}, 3*time.Minute + 5*time.Second, true},
+		{"low-speed reading lost at park, only P re-sent: not driving after the hold", []step{{0, FieldGear, "ShiftStateP"}, {10 * time.Second, FieldVehicleSpeed, 62.0}, {60 * time.Second, FieldGear, "ShiftStateP"}, {90 * time.Second, FieldGear, "ShiftStateP"}, {120 * time.Second, FieldGear, "ShiftStateP"}, {150 * time.Second, FieldGear, "ShiftStateP"}, {180 * time.Second, FieldGear, "ShiftStateP"}}, 3*time.Minute + 5*time.Second, false},
+		{"P re-sent in another representation mid-drive: still driving", []step{{0, FieldGear, "ShiftStateP"}, {10 * time.Second, FieldVehicleSpeed, 62.0}, {40 * time.Second, FieldGear, "P"}}, 50 * time.Second, true},
+		{"gear D, moving, then P (parked): not driving", []step{{0, FieldGear, "ShiftStateD"}, {10 * time.Second, FieldVehicleSpeed, 25.0}, {40 * time.Second, FieldGear, "ShiftStateP"}}, 50 * time.Second, false},
+		{"P re-sent while parked, residual speed: not driving", []step{{0, FieldGear, "P"}, {5 * time.Second, FieldVehicleSpeed, 0.6}, {35 * time.Second, FieldGear, "P"}}, 40 * time.Second, false},
 		{"charging inside the hold: not driving", []step{{0, FieldGear, "P"}, {10 * time.Second, FieldVehicleSpeed, 25.0}, {30 * time.Second, FieldChargeState, "DetailedChargeStateCharging"}}, 40 * time.Second, false},
 	}
 	for _, tc := range cases {
@@ -49,6 +56,55 @@ func TestIsDriving_SpeedBackstop(t *testing.T) {
 				t.Errorf("isDriving = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestChangedAt: a value re-sent unchanged keeps ChangedAt; a different value moves it.
+func TestChangedAt(t *testing.T) {
+	t0 := time.Unix(1_800_000_000, 0)
+	s := New("VIN")
+	set := func(at time.Duration, v any) FieldValue {
+		s.SetClock(func() time.Time { return t0.Add(at) })
+		s.SetField("VIN", FieldGear, v)
+		snap, _ := s.Snapshot("VIN")
+		return snap.Fields[FieldGear]
+	}
+	if f := set(0, "ShiftStateP"); !f.ChangedAt.Equal(t0) {
+		t.Fatalf("first value: ChangedAt = %v, want %v", f.ChangedAt, t0)
+	}
+	if f := set(30*time.Second, "ShiftStateP"); !f.ChangedAt.Equal(t0) || !f.UpdatedAt.Equal(t0.Add(30*time.Second)) {
+		t.Fatalf("re-sent value: ChangedAt %v UpdatedAt %v", f.ChangedAt, f.UpdatedAt)
+	}
+	if f := set(60*time.Second, "ShiftStateD"); !f.ChangedAt.Equal(t0.Add(60 * time.Second)) {
+		t.Fatalf("new value: ChangedAt = %v", f.ChangedAt)
+	}
+	// The same gear in another representation is not a change.
+	if f := set(90*time.Second, "D"); !f.ChangedAt.Equal(t0.Add(60 * time.Second)) {
+		t.Fatalf("D after ShiftStateD: ChangedAt = %v, want unchanged", f.ChangedAt)
+	}
+	// Location is a map: compared by value, never a panic, and an equal map keeps ChangedAt.
+	loc := func(at time.Duration) FieldValue {
+		s.SetClock(func() time.Time { return t0.Add(at) })
+		s.SetField("VIN", FieldLocation, map[string]any{"latitude": 1.0, "longitude": 2.0})
+		snap, _ := s.Snapshot("VIN")
+		return snap.Fields[FieldLocation]
+	}
+	loc(100 * time.Second)
+	if f := loc(110 * time.Second); !f.ChangedAt.Equal(t0.Add(100 * time.Second)) {
+		t.Fatalf("equal Location: ChangedAt = %v", f.ChangedAt)
+	}
+	// ChangedAt survives the state file (JSON).
+	in := FieldValue{Value: "ShiftStateP", UpdatedAt: t0.Add(time.Minute), ChangedAt: t0, Count: 2}
+	b, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out FieldValue
+	if err := json.Unmarshal(b, &out); err != nil || !out.ChangedAt.Equal(t0) {
+		t.Fatalf("round trip: ChangedAt %v err %v", out.ChangedAt, err)
+	}
+	if got := (FieldValue{UpdatedAt: t0}).Since(); !got.Equal(t0) {
+		t.Fatalf("legacy Since = %v, want UpdatedAt", got)
 	}
 }
 

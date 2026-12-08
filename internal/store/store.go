@@ -4,6 +4,7 @@
 package store
 
 import (
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -77,12 +78,24 @@ const (
 // FieldValue is a decoded telemetry value plus when it arrived and how many
 // times the field has been received since startup (drive-verification counter).
 // SourceAt is when the car stamped the record (its createdAt); zero if the
-// record carried none.
+// record carried none. ChangedAt is when the value last differed from the one
+// held: a field the car re-sends unchanged (resend_interval_seconds) refreshes
+// UpdatedAt but not ChangedAt. Zero in state persisted by an older build.
 type FieldValue struct {
 	Value     any
 	UpdatedAt time.Time
 	SourceAt  time.Time
+	ChangedAt time.Time
 	Count     int
+}
+
+// Since returns when the held value took effect: ChangedAt, or UpdatedAt for a
+// value persisted before ChangedAt existed.
+func (f FieldValue) Since() time.Time {
+	if f.ChangedAt.IsZero() {
+		return f.UpdatedAt
+	}
+	return f.ChangedAt
 }
 
 // Ordering by the car's own timestamp has two guards against a car clock that
@@ -111,6 +124,11 @@ type Snapshot struct {
 	// MovingAt is when VehicleSpeed last arrived at or above movingSpeed; zero
 	// if it has not since this process started. See isDriving.
 	MovingAt time.Time
+	// LastChange is when an accepted reading last changed a field's value. A
+	// value the car re-sends unchanged (resend_interval_seconds) refreshes LastV
+	// but not LastChange, so a parked car's Gear heartbeat cannot pass for a
+	// car still on the move (isDriving). Zero until a value changes after start.
+	LastChange time.Time
 	// Restored is true while every field came from the state file and the car
 	// has sent nothing since this process started.
 	Restored bool
@@ -256,6 +274,7 @@ type vehicle struct {
 	lastV        time.Time
 	lastActivity time.Time
 	movingAt     time.Time
+	lastChange   time.Time
 	restored     bool
 }
 
@@ -364,7 +383,13 @@ func (s *Store) SetFieldAt(vin, field string, value any, sourceAt time.Time) boo
 	if !sourceAt.IsZero() && (v.maxSourceAt.IsZero() || sourceAt.After(v.maxSourceAt)) {
 		v.maxSourceAt = sourceAt
 	}
-	v.fields[field] = FieldValue{Value: value, UpdatedAt: now, SourceAt: sourceAt, Count: prev.Count + 1}
+	changedAt := now
+	if !prev.UpdatedAt.IsZero() && sameValue(field, prev.Value, value) {
+		changedAt = prev.Since()
+	} else {
+		v.lastChange = now
+	}
+	v.fields[field] = FieldValue{Value: value, UpdatedAt: now, SourceAt: sourceAt, ChangedAt: changedAt, Count: prev.Count + 1}
 	if field == FieldVehicleSpeed {
 		if sp, ok := ToFloat(value); ok && sp >= movingSpeed {
 			v.movingAt = now
@@ -375,6 +400,18 @@ func (s *Store) SetFieldAt(vin, field string, value any, sourceAt time.Time) boo
 	v.mu.Unlock()
 	s.gen.Add(1)
 	return true
+}
+
+// sameValue reports whether a reading repeats the held value. Gear compares
+// by meaning ("P", "ShiftStateP" and the proto enum 2 are all P), so a change
+// of representation is not taken for a shift.
+func sameValue(field string, a, b any) bool {
+	if field == FieldGear {
+		if ga, gb := GearString(a), GearString(b); ga != "" || gb != "" {
+			return ga == gb
+		}
+	}
+	return reflect.DeepEqual(a, b)
 }
 
 // isStale reports whether a reading the car stamped at src is older than the
@@ -445,6 +482,7 @@ func (s *Store) Snapshot(vin string) (Snapshot, bool) {
 		LastV:        v.lastV,
 		LastActivity: v.lastActivity,
 		MovingAt:     v.movingAt,
+		LastChange:   v.lastChange,
 		Restored:     v.restored,
 	}, true
 }
