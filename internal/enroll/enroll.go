@@ -119,6 +119,13 @@ var requiredMinimumDelta = map[string]int{
 	"SelfDrivingMilesSinceReset": 1,
 }
 
+// gearResend is the resend_interval_seconds Gear gets when its tier has none.
+// The car sends Gear only when it changes. When it moves from Wi-Fi to cellular
+// it can hold two connections for a minute, and a shift sent on the one that
+// dies is lost: the car read P for the whole drive. A resend corrects a lost
+// shift within this many seconds while the car is awake.
+const gearResend = 60
+
 // FTC is a fleet_telemetry_config. Wrap it with Wrap before posting it.
 type FTC struct {
 	Hostname    string                    `json:"hostname"`
@@ -148,6 +155,8 @@ func Generate(profile, hostname string, port int) FTC {
 		}
 		if t.resend > 0 {
 			fc["resend_interval_seconds"] = t.resend
+		} else if f == "Gear" {
+			fc["resend_interval_seconds"] = gearResend
 		}
 		out.Fields[f] = fc
 	}

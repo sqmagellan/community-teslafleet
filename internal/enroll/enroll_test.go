@@ -66,3 +66,18 @@ func TestGenerate_RequiredMinimumDelta(t *testing.T) {
 		t.Errorf("Location should not get a minimum_delta")
 	}
 }
+
+// Gear is sent only when it changes, so a shift lost in a network handoff
+// stayed wrong until the next one. Every profile that enrolls Gear resends it.
+func TestGenerate_GearResends(t *testing.T) {
+	for profile, want := range map[string]int{"balanced": gearResend, "live": gearResend, "eco": tiers["responsive"].resend} {
+		g, ok := Generate(profile, "x", 443).Fields["Gear"]
+		if !ok || g["resend_interval_seconds"] != want {
+			t.Errorf("%s Gear = %v, want resend %d", profile, g, want)
+		}
+	}
+	// The other drive fields are unchanged: Location stays send-on-change.
+	if loc := Generate("balanced", "x", 443).Fields["Location"]; loc["resend_interval_seconds"] != 0 {
+		t.Errorf("balanced Location = %v, want no resend", loc)
+	}
+}
