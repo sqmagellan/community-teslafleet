@@ -169,9 +169,9 @@ func (s *Store) keysPresent() bool {
 	return false
 }
 
-func (s *Store) publicPEM() ([]byte, error)   { return os.ReadFile(s.publicPath()) }
-func (s *Store) clientSecret() string         { b, _ := os.ReadFile(s.secretPath()); return string(b) }
-func (s *Store) saveSecret(v string) error    { return atomicWrite(s.secretPath(), []byte(v), 0o600) }
+func (s *Store) publicPEM() ([]byte, error) { return os.ReadFile(s.publicPath()) }
+func (s *Store) clientSecret() string       { b, _ := os.ReadFile(s.secretPath()); return string(b) }
+func (s *Store) saveSecret(v string) error  { return atomicWrite(s.secretPath(), []byte(v), 0o600) }
 
 // atomicWrite replaces path with b. Each call writes its own temp file: a
 // fixed name let two concurrent saves write into one file, and the second

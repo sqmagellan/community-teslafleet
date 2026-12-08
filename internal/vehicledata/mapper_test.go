@@ -12,9 +12,9 @@ func TestBuild_OverlayAndUnits(t *testing.T) {
 	vin := "5YJ3TESTVIN000001"
 	st := store.New(vin)
 	st.SetField(vin, store.FieldSoc, float64(72))
-	st.SetField(vin, store.FieldRatedRange, float64(300))   // km
+	st.SetField(vin, store.FieldRatedRange, float64(300))      // km
 	st.SetField(vin, store.FieldEstBatteryRange, float64(280)) // km
-	st.SetField(vin, store.FieldOdometer, float64(10000))   // km
+	st.SetField(vin, store.FieldOdometer, float64(10000))      // km
 	st.SetField(vin, store.FieldLocation, map[string]any{"latitude": 55.12, "longitude": 12.34})
 	st.SetField(vin, store.FieldGear, "P")
 	st.SetConnectivity(vin, "online")

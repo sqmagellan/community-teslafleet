@@ -301,9 +301,9 @@ type Units struct {
 }
 
 type State struct {
-	StaleAfterSeconds    int    `yaml:"stale_after_seconds"`
-	OnlineGraceSeconds   int    `yaml:"online_grace_seconds"`
-	ReportAsleepWhenIdle bool   `yaml:"report_asleep_when_idle"`
+	StaleAfterSeconds    int  `yaml:"stale_after_seconds"`
+	OnlineGraceSeconds   int  `yaml:"online_grace_seconds"`
+	ReportAsleepWhenIdle bool `yaml:"report_asleep_when_idle"`
 	// SnapshotPath persists the last-known field values to disk so they survive a
 	// gateway restart: a car that is asleep/away streams nothing, so without this
 	// its battery/charge-limit/plugged_in sensors would read "unknown" after every
