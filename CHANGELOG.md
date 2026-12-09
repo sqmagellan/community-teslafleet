@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.3.2: no phantom drive after a park (2026-12-09)
 
-- **No phantom drive after a park.** As a car shuts down after parking it sends Gear as invalid. The gateway treated that as no gear at all, so the speed backstop ignored the park and reported a drive for up to 2 minutes after it: Home Assistant showed D, and TeslaMate opened a short drive of about 50 m after many parks. An invalid Gear now keeps the time the last real gear took effect, so the P still ends the drive. The same P coming back after an invalid reading is not a new shift either, so it does not end a drive whose gear is stuck at P.
+- **No phantom drive after a park.** As a car shuts down after parking it sends Gear as invalid. The gateway treated that as no gear at all, so the speed backstop ignored the park and reported a drive for up to 2 minutes after it: Home Assistant showed D, and TeslaMate opened a short drive of about 50 m after many parks. An invalid Gear now keeps the time the last real gear took effect, so the P still ends the drive. The same P coming back after an invalid reading is not a new shift either, so it does not end a drive whose gear is stuck at P (unless the gateway restarted in between).
 - **A restored charge state no longer comes back on unrelated readings.** After a restart the gateway ignores the saved charge state until the car sends something. Any reading ended that, so a charge that finished while the gateway was down came back as charging with the first cabin temperature. Driving and charging now use only values the car has sent since the restart; the saved values are still shown.
+- **Recordings can be replayed as tests.** With `recording.enabled`, lines now also carry the car's own timestamp (`created_at`) when it sent one and mark resends. Readings the gateway dropped as older than the value it holds are recorded and marked, and connectivity events are recorded too. `go run ./cmd/replaycut` cuts one car's time window into a fixture with a synthetic VIN, times moved to 2026-01-01, the route replaced by a straight line with the same step distances, the odometer restarted at 10000, and navigation, name, heading and lifetime energy fields dropped. `internal/replay` plays every fixture back second by second against the driving spans written for it. A rotation whose rename fails now appends instead of truncating the recording.
 
 ## 0.3.1: Gear is resent, and a resent P no longer ends a drive (2026-12-08)
 
