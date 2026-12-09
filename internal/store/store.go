@@ -87,6 +87,10 @@ type FieldValue struct {
 	SourceAt  time.Time
 	ChangedAt time.Time
 	Count     int
+
+	// restored marks a value loaded from the state file that the car has not
+	// sent since. Not persisted. See Derive.
+	restored bool
 }
 
 // Since returns when the held value took effect: ChangedAt, or UpdatedAt for a
@@ -133,6 +137,28 @@ type Snapshot struct {
 	// Restored is true while every field came from the state file and the car
 	// has sent nothing since this process started.
 	Restored bool
+}
+
+// withoutRestored is s without the fields that came from the state file and
+// have not been sent again since this process started.
+func (s Snapshot) withoutRestored() Snapshot {
+	n := 0
+	for _, fv := range s.Fields {
+		if fv.restored {
+			n++
+		}
+	}
+	if n == 0 {
+		return s
+	}
+	live := make(map[string]FieldValue, len(s.Fields)-n)
+	for k, fv := range s.Fields {
+		if !fv.restored {
+			live[k] = fv
+		}
+	}
+	s.Fields = live
+	return s
 }
 
 // Field returns a field's value. A field the car last reported as invalid
@@ -276,6 +302,7 @@ type vehicle struct {
 	lastActivity time.Time
 	movingAt     time.Time
 	lastMove     time.Time
+	lastGear     string // the last valid Gear ("P", "D", "R", "N"); see SetFieldAt
 	restored     bool
 }
 
@@ -388,10 +415,22 @@ func (s *Store) SetFieldAt(vin, field string, value any, sourceAt time.Time) boo
 	changedAt := now
 	if !prev.UpdatedAt.IsZero() && sameValue(field, prev.Value, value) {
 		changedAt = prev.Since()
+	} else if field == FieldGear && !prev.UpdatedAt.IsZero() && (GearString(value) == "" || GearString(value) == v.lastGear) {
+		// An invalid Gear (the car shutting down after a park, or a gear it
+		// cannot read) is not a shift, and neither is the same gear coming
+		// back after one: keep when the last valid gear took effect. isDriving
+		// then still sees a P taken after the last moving speed, and a stuck P
+		// that goes invalid and is re-sent mid-drive does not end the drive.
+		changedAt = prev.Since()
 	} else if field == FieldLocation || field == FieldOdometer {
 		v.lastMove = now
 	}
 	v.fields[field] = FieldValue{Value: value, UpdatedAt: now, SourceAt: sourceAt, ChangedAt: changedAt, Count: prev.Count + 1}
+	if field == FieldGear {
+		if gs := GearString(value); gs != "" {
+			v.lastGear = gs
+		}
+	}
 	if field == FieldVehicleSpeed {
 		if sp, ok := ToFloat(value); ok && sp >= movingSpeed {
 			v.movingAt = now

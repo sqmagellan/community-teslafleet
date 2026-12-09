@@ -94,6 +94,10 @@ func (s *Store) Load(path string) (int, error) {
 			if !fv.SourceAt.IsZero() && fv.SourceAt.After(now.Add(MaxSourceSkew)) {
 				fv.SourceAt = time.Time{}
 			}
+			fv.restored = true
+			if name == FieldGear {
+				v.lastGear = GearString(fv.Value)
+			}
 			v.fields[name] = fv
 		}
 		v.restored = len(pv.Fields) > 0

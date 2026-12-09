@@ -20,13 +20,15 @@ type Derived struct {
 // emulator is free. report_asleep_when_idle lets TeslaMate still log sleep.
 func Derive(s Snapshot, cfg config.State, now time.Time) Derived {
 	d := Derived{}
-	// A restored Gear D or DetailedChargeState Charging is what the car was
-	// doing when the last process stopped. If the car fell asleep during the
-	// downtime it never sends the update, so trusting those values would pin it
-	// driving or charging, and online, until its next drive.
-	if !s.Restored {
-		d.Driving, d.Charging = isDriving(s, now), isCharging(s)
-	}
+	// A restored DetailedChargeState Charging (or charging power) is what the
+	// car was doing when the last process stopped. If the charge ended during
+	// the downtime the update was lost, so trusting it would pin the car
+	// charging, and online, until its next charge. Only values the car has
+	// sent since this process started decide driving and charging. A whole-car
+	// flag did this before, but any reading cleared it, so the first cabin
+	// temperature after a restart brought the stale Charging back.
+	live := s.withoutRestored()
+	d.Driving, d.Charging = isDriving(live, now), isCharging(live)
 
 	grace := time.Duration(cfg.OnlineGraceSeconds) * time.Second
 	stale := time.Duration(cfg.StaleAfterSeconds) * time.Second
@@ -65,7 +67,13 @@ func isDriving(s Snapshot, now time.Time) bool {
 	// never sends a clean 0, so it stayed true forever after a drive, which
 	// pinned the car "driving/online" and the speed sensor non-zero while parked.
 	// Gear reliably streams P on park.
-	g, hasGear := s.Field(FieldGear)
+	//
+	// The raw entry, not s.Field: a car shutting down after it parks sends
+	// Gear "invalid", held as nil, and s.Field reports that as no gear at all.
+	// The backstop below then ignored the park and revived the drive for the
+	// rest of movingHold, so HA showed D for up to 2 minutes after a park and
+	// TeslaMate opened a 50 m phantom drive (2026-10 to 2026-12-08).
+	g, hasGear := s.Fields[FieldGear]
 	if hasGear && isMovingGear(GearString(g.Value)) {
 		return true
 	}

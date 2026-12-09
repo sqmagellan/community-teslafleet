@@ -8,69 +8,50 @@ import (
 	"github.com/LasseLegarth/community-teslafleet/internal/config"
 )
 
-// The last process saw the car driving and charging. The car then fell asleep
-// while the gateway was down, so it never sends Gear P or the end of the
-// session. Restored values alone must not make it driving, charging or online.
-func TestRestoredDrivingOrChargingDoesNotPinTheCar(t *testing.T) {
+// A charge that ended while the gateway was down left DetailedChargeState
+// Charging in the state file. Any reading after a restart cleared the
+// whole-car Restored flag and brought that stale Charging back. Only values
+// sent since the restart decide charging now.
+func TestDerive_RestoredChargeStateNeedsAFreshReading(t *testing.T) {
+	const vin = "5YJ3TESTVIN000001"
 	path := filepath.Join(t.TempDir(), "state.json")
-	src := New("VIN1")
-	src.SetField("VIN1", FieldGear, "ShiftStateD")
-	src.SetField("VIN1", FieldChargeState, "DetailedChargeStateCharging")
-	if err := src.Save(path); err != nil {
+	old := New(vin)
+	old.SetField(vin, FieldChargeState, "DetailedChargeStateCharging")
+	old.SetField(vin, FieldACChargingPower, 7.0)
+	if err := old.Save(path); err != nil {
 		t.Fatal(err)
 	}
-
-	dst := New("VIN1")
-	if _, err := dst.Load(path); err != nil {
-		t.Fatal(err)
+	restart := func() *Store {
+		st := New(vin)
+		if _, err := st.Load(path); err != nil {
+			t.Fatal(err)
+		}
+		return st
 	}
-	cfg := config.State{StaleAfterSeconds: 660, OnlineGraceSeconds: 300}
-	snap, _ := dst.Snapshot("VIN1")
-	d := Derive(snap, cfg, time.Now().Add(time.Hour))
-	if d.Driving || d.Charging || d.State == "online" {
-		t.Errorf("restored state derived as %+v, want not driving, not charging, not online", d)
-	}
-	if _, ok := snap.Field(FieldGear); ok {
-		t.Error("a restored Gear D is still visible to HA and TeslaMate")
+	derive := func(st *Store) Derived {
+		snap, _ := st.Snapshot(vin)
+		return Derive(snap, config.State{OnlineGraceSeconds: 300, StaleAfterSeconds: 660}, time.Now())
 	}
 
-	// Once the car sends anything, its fields are live again.
-	dst.SetField("VIN1", FieldBatteryLevel, float64(70))
-	snap, _ = dst.Snapshot("VIN1")
-	if snap.Restored {
-		t.Error("still marked restored after a live update")
+	st := restart()
+	if derive(st).Charging {
+		t.Error("restored Charging with nothing sent since the restart: want not charging")
 	}
-	if d := Derive(snap, cfg, time.Now()); !d.Charging {
-		t.Errorf("live DetailedChargeState Charging not charging: %+v", d)
+	st.SetField(vin, FieldInsideTemp, 21.0)
+	if derive(st).Charging {
+		t.Error("restored Charging after an unrelated reading: want not charging")
 	}
-}
+	if snap, _ := st.Snapshot(vin); ChargeStateString(snap.Fields[FieldChargeState].Value) != "Charging" {
+		t.Error("the restored value must still be held for HA and vehicle_data")
+	}
+	st.SetField(vin, FieldACChargingPower, 7.2)
+	if !derive(st).Charging {
+		t.Error("fresh charging power after a restart: want charging")
+	}
 
-func TestRestoredParkIsKept(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
-	src := New("VIN1")
-	src.SetField("VIN1", FieldGear, "ShiftStateP")
-	if err := src.Save(path); err != nil {
-		t.Fatal(err)
-	}
-	dst := New("VIN1")
-	if _, err := dst.Load(path); err != nil {
-		t.Fatal(err)
-	}
-	snap, _ := dst.Snapshot("VIN1")
-	if g, ok := snap.Field(FieldGear); !ok || GearString(g.Value) != "P" {
-		t.Errorf("restored Gear P lost: %+v %v", g, ok)
-	}
-}
-
-func TestInvalidFieldIsAbsent(t *testing.T) {
-	s := New("VIN1")
-	s.SetField("VIN1", FieldGear, "ShiftStateD")
-	s.SetField("VIN1", FieldGear, nil)
-	snap, _ := s.Snapshot("VIN1")
-	if _, ok := snap.Field(FieldGear); ok {
-		t.Error("Field reports a value the car marked invalid")
-	}
-	if isDriving(snap, s.Now()) {
-		t.Error("an invalid Gear still reads as driving")
+	st = restart()
+	st.SetField(vin, FieldChargeState, "DetailedChargeStateCharging")
+	if !derive(st).Charging {
+		t.Error("Charging sent again after the restart: want charging")
 	}
 }

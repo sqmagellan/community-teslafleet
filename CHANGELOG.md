@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **No phantom drive after a park.** As a car shuts down after parking it sends Gear as invalid. The gateway treated that as no gear at all, so the speed backstop ignored the park and reported a drive for up to 2 minutes after it: Home Assistant showed D, and TeslaMate opened a short drive of about 50 m after many parks. An invalid Gear now keeps the time the last real gear took effect, so the P still ends the drive. The same P coming back after an invalid reading is not a new shift either, so it does not end a drive whose gear is stuck at P.
+- **A restored charge state no longer comes back on unrelated readings.** After a restart the gateway ignores the saved charge state until the car sends something. Any reading ended that, so a charge that finished while the gateway was down came back as charging with the first cabin temperature. Driving and charging now use only values the car has sent since the restart; the saved values are still shown.
+
 ## 0.3.1: Gear is resent, and a resent P no longer ends a drive (2026-12-08)
 
 - **Gear is resent every minute.** The car sends Gear only when it changes. While it moves from Wi-Fi to cellular it can hold two connections for a minute, and a shift sent on the one that drops is lost, so Home Assistant showed P for a whole drive. Balanced and live now ask the car to resend Gear every 60 seconds while it is awake, so a lost shift is corrected at the next resend that arrives; eco already resent it every 4 minutes. A car that stays awake all day (Sentry Mode) sends up to 1,440 more signals a day. Enroll again (steps 6b and 7) to apply it.
