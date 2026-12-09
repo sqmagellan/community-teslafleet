@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newTestRecorder(t *testing.T, maxMB int) (*Recorder, string) {
@@ -111,6 +112,22 @@ func TestRotateFlushesBeforeRename(t *testing.T) {
 	for _, ln := range strings.Split(strings.TrimRight(old, "\n"), "\n") {
 		if !strings.HasPrefix(ln, "{") || !strings.HasSuffix(ln, "}") {
 			t.Errorf("truncated line in rotated file: %q", ln)
+		}
+	}
+}
+
+// A replay needs the car's own timestamp, the resend flag and the readings the
+// store dropped, and connectivity events, not just the accepted values.
+func TestRecordReadingKeepsWhatAReplayNeeds(t *testing.T) {
+	r, path := newTestRecorder(t, 100)
+	created := time.Date(2026, 12, 8, 22, 58, 21, 0, time.UTC)
+	r.RecordReading(Reading{VIN: "V", Field: "Gear", Value: nil, CreatedAt: created, Resend: true, Dropped: true})
+	r.RecordConnectivity("V", "offline", created)
+	r.Close()
+	got := read(t, path)
+	for _, want := range []string{`"field":"Gear","value":null`, `"created_at":"2026-12-08T22:58:21Z"`, `"resend":true`, `"dropped":true`, `"connectivity":"offline"`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("recording lacks %s:\n%s", want, got)
 		}
 	}
 }

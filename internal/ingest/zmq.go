@@ -325,12 +325,16 @@ func (c *Consumer) applyV(p vPayload) {
 			"vin", p.Vin, "created_at", p.CreatedAt, "skew", created.Sub(c.store.Now()).Round(time.Second))
 	}
 	var stale []string
+	arrived := c.store.Now() // one receive time for the whole record, as the store saw it
 	for _, d := range p.Data {
 		if d.Key == "" {
 			continue
 		}
 		if val, ok := extractValue(d.Value); ok {
-			if !c.store.SetFieldAt(p.Vin, d.Key, val, created) {
+			kept := c.store.SetFieldAt(p.Vin, d.Key, val, created)
+			c.rec.RecordReading(recorder.Reading{VIN: p.Vin, Field: d.Key, Value: val, At: arrived,
+				CreatedAt: created, Resend: p.IsResend, Dropped: !kept})
+			if !kept {
 				if d.Key == store.FieldLocation {
 					stale = append(stale, d.Key)
 				} else {
@@ -338,7 +342,6 @@ func (c *Consumer) applyV(p vPayload) {
 				}
 				continue
 			}
-			c.rec.Record(p.Vin, d.Key, val)
 			// Do not log raw GPS coordinates; redact the Location value.
 			if d.Key == store.FieldLocation {
 				c.log.Debug("telemetry", "vin", p.Vin, "field", d.Key, "value", "<redacted>")
@@ -381,6 +384,7 @@ func (c *Consumer) applyConnectivity(p connPayload) {
 	}
 	created, _ := time.Parse(time.RFC3339Nano, p.CreatedAt)
 	c.store.SetConnectivityAt(p.Vin, status, created)
+	c.rec.RecordConnectivity(p.Vin, status, created)
 	c.log.Info("connectivity", "vin", p.Vin, "status", status)
 }
 

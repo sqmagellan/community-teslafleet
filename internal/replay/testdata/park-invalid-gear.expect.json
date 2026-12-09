@@ -1,0 +1,11 @@
+{
+  "note": "Cut with cmd/replaycut from a recorded drive: the last 3 minutes and the 4 minutes after it. The drive was already under way when the cut starts, and TeslaMate's end of the drive matches the car's shift to P. The car then sent Gear invalid 9 s after parking, which used to bring the drive back for about 2 minutes.",
+  "vin": "5YJ3TESTVIN000001",
+  "driving": [
+    {
+      "from": "2026-01-01T00:00:00Z",
+      "to": "2026-01-01T00:03:10.994Z"
+    }
+  ],
+  "tolerance_s": 2
+}
