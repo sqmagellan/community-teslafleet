@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Controls follow the car.** The seat heater selects, climate keeper, steering wheel heater, cabin overheat protection, guest mode and charging amps showed the last value set in Home Assistant, so a change made in the car never appeared. They now read the values the car streams, and show unknown until it has sent one. After a command they change when the car reports the new value, which can take up to that field's telemetry interval (60 seconds in balanced). Preconditioning (max) still shows the last command.
+- **Front seat coolers.** Two new selects, seat cooler front left and front right, set off, low, medium or high and show the level the car reports. They are for cars with ventilated front seats.
 
 ## 0.3.2: no phantom drive after a park (2026-12-09)
 

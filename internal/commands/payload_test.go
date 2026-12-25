@@ -77,6 +77,8 @@ func TestHandle_RejectsUnrecognizedPayloads(t *testing.T) {
 		{"climate_keeper", "kamp", ""},
 		{"seat_heater_front_left", "high", "remote_seat_heater_request"},
 		{"seat_heater_front_left", "hot", ""},
+		{"seat_cooler_front_left", "off", "remote_seat_cooler_request"},
+		{"seat_cooler_front_left", "cold", ""},
 		// lock
 		{"lock", "LOCK\n", "door_lock"},
 		{"lock", "UNLOCK", "door_unlock"},

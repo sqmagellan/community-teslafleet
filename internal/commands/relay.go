@@ -60,7 +60,7 @@ type Entity struct {
 	StateTmpl string
 }
 
-// levelTmpl maps a 0-3 heat level state key onto seatLevels.
+// levelTmpl maps a 0-3 seat heater or cooler level state key onto seatLevels.
 func levelTmpl(key string) string {
 	return "{{ {0: 'off', 1: 'low', 2: 'medium', 3: 'high'}.get(value_json." + key + " | default(-1) | int(-1)) }}"
 }
@@ -73,7 +73,7 @@ func enumTmpl(key, table string) string {
 // Entities is the catalog of command entities published to HA and handled here.
 // Excluded by design: PIN/password-gated (valet, speed-limit, pin-to-drive),
 // destructive (erase_user_data), and model-specific commands that 404 on a Model 3
-// (bioweapon, tonneau, sunroof, seat coolers).
+// (bioweapon, tonneau, sunroof).
 func Entities(cfg config.Commands) []Entity {
 	es := []Entity{
 		// Buttons (momentary).
@@ -120,6 +120,8 @@ func Entities(cfg config.Commands) []Entity {
 		{Key: "seat_heater_rear_left", Component: "select", Name: "Seat heater rear left", Options: seatLevels, StateTmpl: levelTmpl("SeatHeaterRearLeft")},
 		{Key: "seat_heater_rear_center", Component: "select", Name: "Seat heater rear center", Options: seatLevels, StateTmpl: levelTmpl("SeatHeaterRearCenter")},
 		{Key: "seat_heater_rear_right", Component: "select", Name: "Seat heater rear right", Options: seatLevels, StateTmpl: levelTmpl("SeatHeaterRearRight")},
+		{Key: "seat_cooler_front_left", Component: "select", Name: "Seat cooler front left", Options: seatLevels, StateTmpl: levelTmpl("ClimateSeatCoolingFrontLeft")},
+		{Key: "seat_cooler_front_right", Component: "select", Name: "Seat cooler front right", Options: seatLevels, StateTmpl: levelTmpl("ClimateSeatCoolingFrontRight")},
 		// Software updates.
 		{Key: "software_update", Component: "update", Name: "Software update"},
 		{Key: "cancel_update", Component: "button", Name: "Cancel software update"},
@@ -153,6 +155,13 @@ var seatPositions = map[string]int{
 	"seat_heater_rear_left":   2,
 	"seat_heater_rear_center": 4,
 	"seat_heater_rear_right":  5,
+}
+
+// seatCoolerPositions maps a seat-cooler entity key to HvacSeatCoolerPosition_E.
+// This is not the seat heater numbering.
+var seatCoolerPositions = map[string]int{
+	"seat_cooler_front_left":  1,
+	"seat_cooler_front_right": 2,
 }
 
 // locator supplies a vehicle's last-known GPS, needed by commands like
@@ -636,6 +645,15 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 				return
 			}
 			err = r.command(vin, "remote_seat_heater_request", map[string]any{"seat_position": pos, "level": lvl})
+			break
+		}
+		if pos, ok := seatCoolerPositions[key]; ok {
+			lvl, lok := lookupOption(payload, seatCoolerLevels)
+			if !lok {
+				bad("off/low/medium/high")
+				return
+			}
+			err = r.command(vin, "remote_seat_cooler_request", map[string]any{"seat_position": pos, "seat_cooler_level": lvl})
 			break
 		}
 		r.log.Warn("unknown command key", "key", key)
@@ -1263,6 +1281,8 @@ func coverOpen(p string) (bool, bool) {
 var (
 	climateKeeperModes = map[string]int{"off": 0, "keep": 1, "dog": 2, "camp": 3}
 	seatHeaterLevels   = map[string]int{"off": 0, "low": 1, "medium": 2, "high": 3}
+	// HvacSeatCoolerLevel_E: 0 is Unknown, so off is 1.
+	seatCoolerLevels = map[string]int{"off": 1, "low": 2, "medium": 3, "high": 4}
 )
 
 // lookupOption resolves a select payload against its advertised options. A map

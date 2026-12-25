@@ -336,3 +336,32 @@ func TestCabinOverheatFanOnly(t *testing.T) {
 		}
 	}
 }
+
+// The cooler command counts from 1 (0 is Unknown) for both seat and level, unlike
+// the heater command. Heater numbering here would cool the wrong seat.
+func TestSeatCoolerNumbering(t *testing.T) {
+	fastWake(t)
+	f := newFakeCar()
+	defer f.close()
+	f.awake.Store(true)
+	r := f.relay()
+	for _, c := range []struct {
+		key, payload string
+		seat, level  float64
+	}{
+		{"seat_cooler_front_left", "off", 1, 1},
+		{"seat_cooler_front_left", "low", 1, 2},
+		{"seat_cooler_front_right", "medium", 2, 3},
+		{"seat_cooler_front_right", "high", 2, 4},
+	} {
+		f.lastBody.Store("")
+		r.Handle("VIN1", c.key, c.payload)
+		var got map[string]any
+		if err := json.Unmarshal([]byte(f.lastBody.Load().(string)), &got); err != nil {
+			t.Fatalf("%s %s: body %q: %v", c.key, c.payload, f.lastBody.Load(), err)
+		}
+		if got["seat_position"] != c.seat || got["seat_cooler_level"] != c.level {
+			t.Errorf("%s %s sent %v, want seat %v level %v", c.key, c.payload, got, c.seat, c.level)
+		}
+	}
+}

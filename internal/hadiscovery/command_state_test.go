@@ -20,6 +20,8 @@ func TestCommandEntitiesFollowTelemetry(t *testing.T) {
 		"seat_heater_rear_left":   "SeatHeaterRearLeft",
 		"seat_heater_rear_center": "SeatHeaterRearCenter",
 		"seat_heater_rear_right":  "SeatHeaterRearRight",
+		"seat_cooler_front_left":  "ClimateSeatCoolingFrontLeft",
+		"seat_cooler_front_right": "ClimateSeatCoolingFrontRight",
 		"climate_keeper":          "ClimateKeeperMode",
 		"steering_wheel_heater":   "HvacSteeringWheelHeatLevel",
 		"cabin_overheat":          "CabinOverheatProtectionMode",
