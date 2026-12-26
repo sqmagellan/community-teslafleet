@@ -966,7 +966,10 @@ func (p *Publisher) commandDiscoveryConfig(v config.Vehicle, ce commands.Entity,
 	case "switch":
 		c["payload_on"] = "ON"
 		c["payload_off"] = "OFF"
-		if ce.StateKey != "" {
+		if ce.StateTmpl != "" {
+			c["state_topic"] = state
+			c["value_template"] = ce.StateTmpl
+		} else if ce.StateKey != "" {
 			c["state_topic"] = state
 			c["value_template"] = fmt.Sprintf("{%% set v = value_json.%s | default(none) %%}{{ none if v is none else ('ON' if v else 'OFF') }}", ce.StateKey)
 		} else {
@@ -991,7 +994,10 @@ func (p *Publisher) commandDiscoveryConfig(v config.Vehicle, ce commands.Entity,
 		if ce.Unit != "" {
 			c["unit_of_measurement"] = ce.Unit
 		}
-		if ce.StateKey != "" {
+		if ce.StateTmpl != "" {
+			c["state_topic"] = state
+			c["value_template"] = ce.StateTmpl
+		} else if ce.StateKey != "" {
 			c["state_topic"] = state
 			c["value_template"] = fmt.Sprintf("{{ value_json.%s | default(none) }}", ce.StateKey)
 		} else {
@@ -999,7 +1005,12 @@ func (p *Publisher) commandDiscoveryConfig(v config.Vehicle, ce commands.Entity,
 		}
 	case "select":
 		c["options"] = ce.Options
-		c["optimistic"] = true // command-only: no telemetry state for these
+		if ce.StateTmpl != "" {
+			c["state_topic"] = state
+			c["value_template"] = ce.StateTmpl
+		} else {
+			c["optimistic"] = true // no telemetry state: HA assumes the commanded state
+		}
 	case "cover":
 		c["payload_open"] = "OPEN"
 		c["payload_close"] = "CLOSE"

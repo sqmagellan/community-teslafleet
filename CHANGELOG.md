@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Controls follow the car.** The seat heater selects, climate keeper, steering wheel heater, cabin overheat protection, guest mode and charging amps showed the last value set in Home Assistant, so a change made in the car never appeared. They now read the values the car streams, and show unknown until it has sent one. After a command they change when the car reports the new value, which can take up to that field's telemetry interval (60 seconds in balanced). Preconditioning (max) still shows the last command.
+
 ## 0.3.2: no phantom drive after a park (2026-12-09)
 
 - **No phantom drive after a park.** As a car shuts down after parking it sends Gear as invalid. The gateway treated that as no gear at all, so the speed backstop ignored the park and reported a drive for up to 2 minutes after it: Home Assistant showed D, and TeslaMate opened a short drive of about 50 m after many parks. An invalid Gear now keeps the time the last real gear took effect, so the P still ends the drive. The same P coming back after an invalid reading is not a new shift either, so it does not end a drive whose gear is stuck at P (unless the gateway restarted in between).

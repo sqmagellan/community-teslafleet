@@ -1,0 +1,54 @@
+package hadiscovery
+
+import (
+	"regexp"
+	"testing"
+
+	"github.com/LasseLegarth/community-teslafleet/internal/commands"
+	"github.com/LasseLegarth/community-teslafleet/internal/config"
+	"github.com/LasseLegarth/community-teslafleet/internal/store"
+)
+
+var stateKeyRe = regexp.MustCompile(`value_json\.(\w+)`)
+
+// Controls whose real value the car streams must follow telemetry. As optimistic
+// entities they kept showing the last commanded value after a change in the car.
+func TestCommandEntitiesFollowTelemetry(t *testing.T) {
+	want := map[string]string{
+		"seat_heater_front_left":  "SeatHeaterLeft",
+		"seat_heater_front_right": "SeatHeaterRight",
+		"seat_heater_rear_left":   "SeatHeaterRearLeft",
+		"seat_heater_rear_center": "SeatHeaterRearCenter",
+		"seat_heater_rear_right":  "SeatHeaterRearRight",
+		"climate_keeper":          "ClimateKeeperMode",
+		"steering_wheel_heater":   "HvacSteeringWheelHeatLevel",
+		"cabin_overheat":          "CabinOverheatProtectionMode",
+		"guest_mode":              "GuestModeEnabled",
+		"charging_amps":           "ChargeCurrentRequest",
+	}
+	p := newTestPublisher()
+	for _, ce := range commands.Entities(config.Commands{}) {
+		field, ok := want[ce.Key]
+		if !ok {
+			continue
+		}
+		delete(want, ce.Key)
+		c := p.commandDiscoveryConfig(config.Vehicle{VIN: "VIN1"}, ce, nil, nil)
+		if _, opt := c["optimistic"]; opt || c["state_topic"] == nil {
+			t.Errorf("%s is optimistic; it has telemetry state", ce.Key)
+		}
+		// The template must read a key the state payload really carries for this field.
+		tmpl, _ := c["value_template"].(string)
+		snap := store.Snapshot{Fields: map[string]store.FieldValue{field: {Value: float64(2)}}}
+		st := buildState(snap, store.Derived{}, config.Units{})
+		m := stateKeyRe.FindStringSubmatch(tmpl)
+		if m == nil {
+			t.Errorf("%s template %q reads no state key", ce.Key, tmpl)
+		} else if _, ok := st[m[1]]; !ok {
+			t.Errorf("%s reads %q, which the payload lacks for field %s", ce.Key, m[1], field)
+		}
+	}
+	for k := range want {
+		t.Errorf("command entity %s missing from catalog", k)
+	}
+}
