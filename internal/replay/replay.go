@@ -27,6 +27,7 @@ type Event struct {
 	Resend       bool
 	Dropped      bool
 	Connectivity string
+	ConnectionID string
 }
 
 type line struct {
@@ -38,6 +39,7 @@ type line struct {
 	Resend       bool   `json:"resend"`
 	Dropped      bool   `json:"dropped"`
 	Connectivity string `json:"connectivity"`
+	ConnectionID string `json:"connection_id"`
 }
 
 // Read parses a recording. Blank lines are skipped; any other line that does
@@ -61,7 +63,7 @@ func Read(r io.Reader) ([]Event, error) {
 		if err != nil {
 			return nil, fmt.Errorf("line %d: t: %w", n, err)
 		}
-		ev := Event{T: t, VIN: l.VIN, Field: l.Field, Value: l.Value, Resend: l.Resend, Dropped: l.Dropped, Connectivity: l.Connectivity}
+		ev := Event{T: t, VIN: l.VIN, Field: l.Field, Value: l.Value, Resend: l.Resend, Dropped: l.Dropped, Connectivity: l.Connectivity, ConnectionID: l.ConnectionID}
 		if l.CreatedAt != "" {
 			if ev.CreatedAt, err = time.Parse(time.RFC3339Nano, l.CreatedAt); err != nil {
 				return nil, fmt.Errorf("line %d: created_at: %w", n, err)
@@ -109,7 +111,7 @@ func (p *Player) AdvanceTo(t time.Time) {
 		case ev.Dropped && !p.ApplyDropped:
 		case ev.Field == "":
 			if ev.Connectivity != "" {
-				p.Store.SetConnectivityAt(ev.VIN, ev.Connectivity, ev.CreatedAt)
+				p.Store.SetConnectivityWithID(ev.VIN, ev.Connectivity, ev.CreatedAt, ev.ConnectionID)
 			}
 		default:
 			p.Store.SetFieldAt(ev.VIN, ev.Field, ev.Value, ev.CreatedAt)

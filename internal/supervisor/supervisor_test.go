@@ -78,3 +78,24 @@ func TestChildEnvDropsGatewaySecrets(t *testing.T) {
 		t.Errorf("child env = %v", got)
 	}
 }
+
+func TestPipeDrainsOversizedLineWithoutDeadlock(t *testing.T) {
+	pr, pw := io.Pipe()
+	s := New(quietLogger())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.pipe("test", pr)
+	}()
+	// Write a 2 MiB single line (exceeds the old 1 MiB Scanner limit) plus a trailing line.
+	big := strings.Repeat("a", 2*1024*1024) + "\nnext\n"
+	if _, err := io.WriteString(pw, big); err != nil {
+		t.Fatalf("write oversized line: %v", err)
+	}
+	_ = pw.Close()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("pipe deadlocked on >1MB line")
+	}
+}

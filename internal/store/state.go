@@ -23,12 +23,9 @@ func Derive(s Snapshot, cfg config.State, now time.Time) Derived {
 	// A restored DetailedChargeState Charging (or charging power) is what the
 	// car was doing when the last process stopped. If the charge ended during
 	// the downtime the update was lost, so trusting it would pin the car
-	// charging, and online, until its next charge. Only values the car has
-	// sent since this process started decide driving and charging. A whole-car
-	// flag did this before, but any reading cleared it, so the first cabin
-	// temperature after a restart brought the stale Charging back.
-	live := s.withoutRestored()
-	d.Driving, d.Charging = isDriving(live, now), isCharging(live)
+	// charging, and online, until its next charge. Only non-restored values
+	// sent since this process started decide driving and charging.
+	d.Driving, d.Charging = isDriving(s, now), isCharging(s)
 
 	grace := time.Duration(cfg.OnlineGraceSeconds) * time.Second
 	stale := time.Duration(cfg.StaleAfterSeconds) * time.Second
@@ -73,7 +70,8 @@ func isDriving(s Snapshot, now time.Time) bool {
 	// The backstop below then ignored the park and revived the drive for the
 	// rest of movingHold, so HA showed D for up to 2 minutes after a park and
 	// TeslaMate opened a 50 m phantom drive (2026-10 to 2026-12-08).
-	g, hasGear := s.Fields[FieldGear]
+	g, rawHasGear := s.Fields[FieldGear]
+	hasGear := rawHasGear && !g.restored
 	if hasGear && isMovingGear(GearString(g.Value)) {
 		return true
 	}
@@ -89,6 +87,15 @@ func isDriving(s Snapshot, now time.Time) bool {
 	if s.MovingAt.IsZero() || (hasGear && !s.MovingAt.After(g.Since())) || isCharging(s) {
 		return false
 	}
+	// Car-clock veto: when both the qualifying speed sample and the gear
+	// transition carry trusted car timestamps from the same clock epoch, a speed
+	// sample at or before the shift cannot trigger the backstop even if it
+	// arrived later over another socket or in the same payload.
+	if hasGear && !s.MovingSourceAt.IsZero() && !g.ChangedSourceAt.IsZero() &&
+		g.ChangedSourceAt.Sub(s.MovingSourceAt) <= maxReorder &&
+		!s.MovingSourceAt.After(g.ChangedSourceAt) {
+		return false
+	}
 	if now.Sub(s.MovingAt) <= movingHold {
 		return true
 	}
@@ -100,7 +107,7 @@ func isDriving(s Snapshot, now time.Time) bool {
 	// (LastMove: Location or Odometer changed). A Gear P the car re-sends
 	// unchanged while parked, or a cabin temperature that keeps changing, must
 	// not keep a drive alive whose low-speed reading was lost.
-	sp, ok := s.Num(FieldVehicleSpeed)
+	sp, ok := s.liveNum(FieldVehicleSpeed)
 	return ok && sp >= movingSpeed && !s.LastMove.IsZero() && now.Sub(s.LastMove) <= movingHold
 }
 
@@ -132,7 +139,7 @@ func isCharging(s Snapshot) bool {
 	// any power reading. Without this, a disconnected car that is still reporting
 	// residual DC power reads as "charging" and TeslaMate opens a phantom charge
 	// session that never closes.
-	if v, ok := s.Field(FieldChargeState); ok {
+	if v, ok := s.liveField(FieldChargeState); ok {
 		switch ChargeStateString(v.Value) {
 		case "Charging":
 			return true
@@ -142,10 +149,10 @@ func isCharging(s Snapshot) bool {
 	}
 	// DCChargingPower decays to a small residual rather than a clean 0, so it
 	// needs the same floor ChargerPower() applies. AC power does reach 0.
-	if p, ok := s.Num(FieldDCChargingPower); ok && p >= dcPowerFloor {
+	if p, ok := s.liveNum(FieldDCChargingPower); ok && p >= dcPowerFloor {
 		return true
 	}
-	if p, ok := s.Num(FieldACChargingPower); ok && p > 0 {
+	if p, ok := s.liveNum(FieldACChargingPower); ok && p > 0 {
 		return true
 	}
 	return false

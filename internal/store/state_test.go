@@ -144,3 +144,63 @@ func TestIsDriving_IgnoresResidualSpeed(t *testing.T) {
 		})
 	}
 }
+
+func TestDisconnectedResidualDCNotFastCharging(t *testing.T) {
+	snap := Snapshot{
+		VIN: "V",
+		Fields: map[string]FieldValue{
+			FieldChargeState:        {Value: "DetailedChargeStateDisconnected"},
+			FieldDCChargingPower:    {Value: 2.5},
+			FieldDCChargingEnergyIn: {Value: 14.34},
+			FieldChargeEnergyIn:     {Value: 0.0},
+		},
+	}
+	if fast, ok := snap.FastChargerPresent(); !ok || fast {
+		t.Errorf("FastChargerPresent = %v,%v; want false,true when Disconnected", fast, ok)
+	}
+	if e, ok := snap.ChargeEnergyAdded(); !ok || e != 0.0 {
+		t.Errorf("ChargeEnergyAdded = %v,%v; want 0.0,true when Disconnected", e, ok)
+	}
+}
+
+func TestRestoredDisconnectedDoesNotOverrideLiveDCCharging(t *testing.T) {
+	snap := Snapshot{
+		VIN: "V",
+		Fields: map[string]FieldValue{
+			FieldChargeState:        {Value: "DetailedChargeStateDisconnected", restored: true},
+			FieldDCChargingPower:    {Value: 45.0},
+			FieldDCChargingEnergyIn: {Value: 18.5},
+			FieldChargeEnergyIn:     {Value: 0.0},
+		},
+	}
+	if fast, ok := snap.FastChargerPresent(); !ok || !fast {
+		t.Errorf("FastChargerPresent = %v,%v; want true,true when only restored state is Disconnected", fast, ok)
+	}
+	if e, ok := snap.ChargeEnergyAdded(); !ok || e != 18.5 {
+		t.Errorf("ChargeEnergyAdded = %v,%v; want 18.5,true for live DC session", e, ok)
+	}
+}
+
+func TestConnectivity_TwoSocketsOutOfOrderDisconnect(t *testing.T) {
+	s := New("VIN")
+	base := s.Now()
+	s.SetConnectivityWithID("VIN", "online", base, "conn-A")
+	s.SetConnectivityWithID("VIN", "online", base.Add(time.Second), "conn-B")
+	// conn-A's newer disconnect arrives before conn-B's slightly older disconnect.
+	s.SetConnectivityWithID("VIN", "offline", base.Add(4*time.Second), "conn-A")
+	snap, _ := s.Snapshot("VIN")
+	if snap.Connectivity != "online" {
+		t.Fatalf("after conn-A disconnect while conn-B open: %q, want online", snap.Connectivity)
+	}
+	s.SetConnectivityWithID("VIN", "offline", base.Add(3*time.Second), "conn-B")
+	snap, _ = s.Snapshot("VIN")
+	if snap.Connectivity != "offline" {
+		t.Fatalf("after both sockets disconnected out of order: %q, want offline", snap.Connectivity)
+	}
+	// A stale delayed CONNECT from before conn-A's disconnect must not resurrect conn-A.
+	s.SetConnectivityWithID("VIN", "online", base.Add(2*time.Second), "conn-A")
+	snap, _ = s.Snapshot("VIN")
+	if snap.Connectivity != "offline" {
+		t.Fatalf("after stale conn-A online: %q, want offline", snap.Connectivity)
+	}
+}

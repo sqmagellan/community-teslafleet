@@ -5,6 +5,9 @@
 - The gateway renews the Tesla access token ten minutes before it expires. A command can keep using the current token while the refresh runs.
 - The gateway syncs saved files to disk before replacing the previous copy, then syncs the directory. This protects the rotated refresh token and saved vehicle state during a power loss.
 - The enrollment wizard reports errors saving its settings. A command that hits a rate limit after a token refresh can still retry once within the existing delay limit.
+- A delayed speed reading from before a shift to park can no longer restart a drive when the car supplied reliable timestamps for both readings. Fields from one telemetry message enter the store together.
+- The gateway tracks overlapping vehicle connections during network changes. It caches vehicle names across restarts, flushes state on shutdown and closes TeslaMate streams before exiting.
+- Telemetry logs now hide origin and destination coordinates, including when the gateway drops an older reading.
 
 ## 0.3.3: Home Assistant controls follow the car (2026-12-28)
 

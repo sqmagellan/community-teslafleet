@@ -152,3 +152,79 @@ func TestShiftState(t *testing.T) {
 		t.Errorf("parked ShiftState = %q, want P", got)
 	}
 }
+
+func TestIsDriving_CarClockVeto(t *testing.T) {
+	t0 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+	t.Run("stuck P resent mid-drive keeps ChangedSourceAt so driving continues", func(t *testing.T) {
+		s := New("VIN")
+		now := t0
+		s.SetClock(func() time.Time { return now })
+		s.SetFieldAt("VIN", FieldGear, "ShiftStateP", t0)
+		now = t0.Add(10 * time.Second)
+		s.SetFieldAt("VIN", FieldVehicleSpeed, 30.0, t0.Add(10*time.Second))
+		now = t0.Add(60 * time.Second)
+		s.SetFieldAt("VIN", FieldGear, "ShiftStateP", t0.Add(60*time.Second))
+		snap, _ := s.Snapshot("VIN")
+		if !isDriving(snap, t0.Add(70*time.Second)) {
+			t.Fatal("re-sent P cleared driving despite speed after original shift")
+		}
+	})
+
+	t.Run("late pre-park speed on second socket is vetoed by car timestamp", func(t *testing.T) {
+		s := New("VIN")
+		now := t0.Add(20 * time.Second)
+		s.SetClock(func() time.Time { return now })
+		s.SetFieldAt("VIN", FieldGear, "ShiftStateP", t0.Add(15*time.Second))
+		now = t0.Add(21 * time.Second)
+		s.SetFieldAt("VIN", FieldVehicleSpeed, 25.0, t0.Add(10*time.Second))
+		snap, _ := s.Snapshot("VIN")
+		if isDriving(snap, t0.Add(25*time.Second)) {
+			t.Fatal("late pre-park speed revived drive after Gear=P")
+		}
+	})
+
+	t.Run("same-payload Gear=P and speed>3 is vetoed", func(t *testing.T) {
+		s := New("VIN")
+		now := t0.Add(20 * time.Second)
+		s.SetClock(func() time.Time { return now })
+		s.SetFieldsAt("VIN", []FieldUpdate{
+			{Field: FieldGear, Value: "ShiftStateP"},
+			{Field: FieldVehicleSpeed, Value: 5.0},
+		}, t0.Add(15*time.Second))
+		snap, _ := s.Snapshot("VIN")
+		if isDriving(snap, t0.Add(20*time.Second)) {
+			t.Fatal("same-timestamp Gear=P and speed triggered backstop")
+		}
+	})
+
+	t.Run("real park with skewed P stamp falls back without false provenance", func(t *testing.T) {
+		s := New("VIN")
+		now := t0.Add(10 * time.Second)
+		s.SetClock(func() time.Time { return now })
+		s.SetFieldAt("VIN", FieldVehicleSpeed, 25.0, t0.Add(10*time.Second))
+		now = t0.Add(20 * time.Second)
+		// >MaxSourceSkew (+45s): ignored as untrusted -> ChangedSourceAt=0, ChangedAt=20s.
+		s.SetFieldAt("VIN", FieldGear, "ShiftStateP", now.Add(45*time.Second))
+		snap, _ := s.Snapshot("VIN")
+		if isDriving(snap, t0.Add(25*time.Second)) {
+			t.Fatal("park with untrusted P stamp stayed driving")
+		}
+		if !snap.Fields[FieldGear].ChangedSourceAt.IsZero() {
+			t.Errorf("ChangedSourceAt = %v, want zero for skewed stamp", snap.Fields[FieldGear].ChangedSourceAt)
+		}
+	})
+
+	t.Run("P stamped +20s ahead clears once later moving speed arrives", func(t *testing.T) {
+		s := New("VIN")
+		now := t0
+		s.SetClock(func() time.Time { return now })
+		s.SetFieldAt("VIN", FieldGear, "ShiftStateP", t0.Add(20*time.Second))
+		now = t0.Add(25 * time.Second)
+		s.SetFieldAt("VIN", FieldVehicleSpeed, 30.0, t0.Add(25*time.Second))
+		snap, _ := s.Snapshot("VIN")
+		if !isDriving(snap, t0.Add(30*time.Second)) {
+			t.Fatal("later moving speed did not overcome +20s P stamp")
+		}
+	})
+}

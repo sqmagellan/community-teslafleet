@@ -176,11 +176,51 @@ func (s *Supervisor) terminate(cmd *exec.Cmd) func() {
 	return func() { t.Stop() }
 }
 
+const maxChildLogLine = 64 * 1024
+
 // pipe forwards a child's output stream to the gateway log, one line per record.
+// Lines longer than maxChildLogLine are truncated and the remainder is drained
+// through the newline so an oversized line never stalls the child pipe.
 func (s *Supervisor) pipe(name string, r io.Reader) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for sc.Scan() {
-		s.log.Info("child", "proc", name, "line", sc.Text())
+	br := bufio.NewReaderSize(r, 64*1024)
+	var buf []byte
+	truncated := false
+	flush := func() {
+		if len(buf) == 0 && !truncated {
+			return
+		}
+		line := strings.TrimSuffix(string(buf), "\r")
+		if truncated {
+			line += "...(truncated)"
+		}
+		s.log.Info("child", "proc", name, "line", line)
+		buf = buf[:0]
+		truncated = false
+	}
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(frag) > 0 {
+			if frag[len(frag)-1] == '\n' {
+				frag = frag[:len(frag)-1]
+			}
+			if !truncated {
+				rem := maxChildLogLine - len(buf)
+				if len(frag) <= rem {
+					buf = append(buf, frag...)
+				} else {
+					buf = append(buf, frag[:rem]...)
+					truncated = true
+				}
+			}
+		}
+		if err == nil {
+			flush()
+			continue
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		flush()
+		return
 	}
 }

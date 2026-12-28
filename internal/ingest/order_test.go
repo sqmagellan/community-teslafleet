@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/LasseLegarth/community-teslafleet/internal/config"
 	"github.com/LasseLegarth/community-teslafleet/internal/store"
 )
 
@@ -154,5 +155,65 @@ func TestStaleDisconnectIgnoredAfterNewerTelemetry(t *testing.T) {
 	c.handleConnectivity([]byte(`{"vin":"VIN1","status":"DISCONNECTED","createdAt":"2026-12-07T19:00:09.500Z"}`))
 	if snap, _ := st.Snapshot("VIN1"); snap.Connectivity != "offline" {
 		t.Errorf("connectivity = %q, want offline when disconnect sourceAt > telemetry sourceAt", snap.Connectivity)
+	}
+}
+
+func TestConnectivityByConnectionID(t *testing.T) {
+	st := store.New("VIN1")
+	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	st.SetClock(func() time.Time { return now })
+	c := &Consumer{store: st, log: slog.New(slog.NewTextHandler(io.Discard, nil)), seenVINs: map[string]bool{}}
+
+	c.handleConnectivity([]byte(`{"vin":"VIN1","status":"CONNECTED","connectionId":"c1","createdAt":"2026-12-09T10:00:00Z"}`))
+	c.handleConnectivity([]byte(`{"vin":"VIN1","status":"CONNECTED","connectionId":"c2","createdAt":"2026-12-09T10:00:01Z"}`))
+	// c1 drops while c2 stays live -> car must remain online.
+	c.handleConnectivity([]byte(`{"vin":"VIN1","status":"DISCONNECTED","connectionId":"c1","createdAt":"2026-12-09T10:00:02Z"}`))
+	if snap, _ := st.Snapshot("VIN1"); snap.Connectivity != "online" {
+		t.Fatalf("connectivity = %q, want online while c2 is still active", snap.Connectivity)
+	}
+	// c2 drops -> no live sockets left -> offline.
+	c.handleConnectivity([]byte(`{"vin":"VIN1","status":"DISCONNECTED","connectionId":"c2","createdAt":"2026-12-09T10:00:03Z"}`))
+	if snap, _ := st.Snapshot("VIN1"); snap.Connectivity != "offline" {
+		t.Fatalf("connectivity = %q, want offline after last connectionId drops", snap.Connectivity)
+	}
+	// Reconnect clears tracked connection IDs so a missed DISCONNECTED during a
+	// ZMQ outage cannot keep a car pinned online.
+	c.handleConnectivity([]byte(`{"vin":"VIN1","status":"CONNECTED","connectionId":"c3","createdAt":"2026-12-09T10:01:00Z"}`))
+	st.ResetConnectivityOnReconnect()
+	c.handleConnectivity([]byte(`{"vin":"VIN1","status":"DISCONNECTED","connectionId":"c4","createdAt":"2026-12-09T10:02:00Z"}`))
+	if snap, _ := st.Snapshot("VIN1"); snap.Connectivity != "offline" {
+		t.Fatalf("connectivity = %q, want offline after ZMQ reconnect cleared stale liveConns", snap.Connectivity)
+	}
+}
+
+func TestSamePayloadSharesReceiptTimestamp(t *testing.T) {
+	st := store.New("VIN1")
+	ticks := 0
+	t0 := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	st.SetClock(func() time.Time {
+		ticks++
+		return t0.Add(time.Duration(ticks) * time.Millisecond)
+	})
+	c := &Consumer{store: st, log: slog.New(slog.NewTextHandler(io.Discard, nil)), seenVINs: map[string]bool{}}
+	c.handleV([]byte(`{"vin":"VIN1","data":[{"key":"Gear","value":{"shiftStateValue":"ShiftStateP"}},{"key":"VehicleSpeed","value":{"doubleValue":5}}]}`))
+	snap, _ := st.Snapshot("VIN1")
+	if !snap.MovingAt.Equal(snap.Fields[store.FieldGear].ChangedAt) {
+		t.Fatalf("MovingAt=%v != Gear.ChangedAt=%v; same record got different receipt times", snap.MovingAt, snap.Fields[store.FieldGear].ChangedAt)
+	}
+}
+
+func TestLatePreParkSpeedVetoedInIngest(t *testing.T) {
+	st := store.New("VIN1")
+	now := time.Date(2026, 12, 9, 10, 0, 20, 0, time.UTC)
+	st.SetClock(func() time.Time { return now })
+	c := &Consumer{store: st, log: slog.New(slog.NewTextHandler(io.Discard, nil)), seenVINs: map[string]bool{}}
+
+	c.handleV([]byte(`{"vin":"VIN1","createdAt":"2026-12-09T10:00:15Z","data":[{"key":"Gear","value":{"shiftStateValue":"ShiftStateP"}}]}`))
+	now = now.Add(time.Second)
+	c.handleV([]byte(`{"vin":"VIN1","createdAt":"2026-12-09T10:00:10Z","data":[{"key":"VehicleSpeed","value":{"doubleValue":25}}]}`))
+
+	snap, _ := st.Snapshot("VIN1")
+	if d := store.Derive(snap, config.State{OnlineGraceSeconds: 60, StaleAfterSeconds: 660}, now); d.Driving {
+		t.Fatalf("Derive.Driving = true after late pre-park speed, want false")
 	}
 }

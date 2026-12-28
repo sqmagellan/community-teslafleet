@@ -1,9 +1,16 @@
 package wss
 
 import (
+	"context"
+	"io"
+	"log/slog"
+	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 
 	"github.com/LasseLegarth/community-teslafleet/internal/config"
 	"github.com/LasseLegarth/community-teslafleet/internal/store"
@@ -106,5 +113,40 @@ func TestBuildCSV_PowerFollowsChargingAndDrivePower(t *testing.T) {
 	parts = strings.Split(buildCSV(driving, store.Derived{State: "online", Driving: true}, units, now), ",")
 	if parts[8] != "20" {
 		t.Errorf("driving pack power = %q, want 20", parts[8])
+	}
+}
+
+func TestServerShutdownClosesWithoutCloseFrame(t *testing.T) {
+	st := store.New("V")
+	cfg := &config.Config{Vehicles: []config.Vehicle{{VIN: "V", ID: 1, VehicleID: 1, DisplayName: "Car"}}}
+	srv := NewServer(st, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial wss: %v", err)
+	}
+	defer conn.Close()
+	// Read control:hello so the server handler is definitely inside its loop.
+	if _, _, err := conn.ReadMessage(); err != nil {
+		t.Fatalf("read hello: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	srv.Shutdown(ctx)
+
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	_, _, err = conn.ReadMessage()
+	if err == nil {
+		t.Fatal("expected read error after Shutdown")
+	}
+	if os.IsTimeout(err) {
+		t.Fatalf("read timed out instead of socket closing immediately on Shutdown: %v", err)
+	}
+	if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+		t.Fatalf("received WebSocket close frame (%v); TeslaMate requires raw TCP close", err)
 	}
 }
