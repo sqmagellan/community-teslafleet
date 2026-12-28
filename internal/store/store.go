@@ -82,11 +82,12 @@ const (
 // held: a field the car re-sends unchanged (resend_interval_seconds) refreshes
 // UpdatedAt but not ChangedAt. Zero in state persisted by an older build.
 type FieldValue struct {
-	Value     any
-	UpdatedAt time.Time
-	SourceAt  time.Time
-	ChangedAt time.Time
-	Count     int
+	Value           any
+	UpdatedAt       time.Time
+	SourceAt        time.Time
+	ChangedAt       time.Time
+	ChangedSourceAt time.Time `json:"changed_source_at,omitempty"`
+	Count           int
 
 	// restored marks a value loaded from the state file that the car has not
 	// sent since. Not persisted. See Derive.
@@ -128,6 +129,9 @@ type Snapshot struct {
 	// MovingAt is when VehicleSpeed last arrived at or above movingSpeed; zero
 	// if it has not since this process started. See isDriving.
 	MovingAt time.Time
+	// MovingSourceAt is the car's own trusted timestamp for the qualifying
+	// MovingAt reading (zero if missing or untrusted).
+	MovingSourceAt time.Time
 	// LastMove is when an accepted reading last changed Location or Odometer.
 	// A value the car re-sends unchanged (resend_interval_seconds) refreshes
 	// LastV but not LastMove, and neither does a change to any other field, so
@@ -139,26 +143,20 @@ type Snapshot struct {
 	Restored bool
 }
 
-// withoutRestored is s without the fields that came from the state file and
-// have not been sent again since this process started.
-func (s Snapshot) withoutRestored() Snapshot {
-	n := 0
-	for _, fv := range s.Fields {
-		if fv.restored {
-			n++
-		}
+// liveField returns a non-restored field's value (ignoring fields loaded from
+// state.json that the car has not sent again since startup).
+func (s Snapshot) liveField(name string) (FieldValue, bool) {
+	fv, ok := s.Fields[name]
+	return fv, ok && !fv.restored && fv.Value != nil
+}
+
+// liveNum returns a non-restored numeric field value as float64.
+func (s Snapshot) liveNum(name string) (float64, bool) {
+	fv, ok := s.Fields[name]
+	if !ok || fv.restored {
+		return 0, false
 	}
-	if n == 0 {
-		return s
-	}
-	live := make(map[string]FieldValue, len(s.Fields)-n)
-	for k, fv := range s.Fields {
-		if !fv.restored {
-			live[k] = fv
-		}
-	}
-	s.Fields = live
-	return s
+	return ToFloat(fv.Value)
 }
 
 // Field returns a field's value. A field the car last reported as invalid
@@ -257,6 +255,16 @@ func (s Snapshot) ChargerPower() (float64, bool) {
 // clean zero, so a plain > 0 test would misread idle as DC charging.
 const dcPowerFloor = 1.0
 
+func (s Snapshot) explicitNotCharging() bool {
+	if v, ok := s.liveField(FieldChargeState); ok {
+		switch ChargeStateString(v.Value) {
+		case "Disconnected", "Complete", "NoPower", "Stopped":
+			return true
+		}
+	}
+	return false
+}
+
 // ChargeEnergyAdded returns the session energy counter in kWh for whichever cable
 // is actually delivering power, and whether a counter was found.
 //
@@ -267,43 +275,49 @@ const dcPowerFloor = 1.0
 // value win during a later AC charge. Pick by active cable instead, and fall back
 // to the AC counter when nothing is charging so idle behaviour is unchanged.
 func (s Snapshot) ChargeEnergyAdded() (float64, bool) {
-	if p, ok := s.Num(FieldDCChargingPower); ok && p >= dcPowerFloor {
-		if v, ok := s.Num(FieldDCChargingEnergyIn); ok {
-			return v, true
-		}
-	}
-	if p, ok := s.Num(FieldACChargingPower); ok && p > 0 {
-		if v, ok := s.Num(FieldChargeEnergyIn); ok {
-			return v, true
+	if !s.explicitNotCharging() {
+		if p, ok := s.Num(FieldDCChargingPower); ok && p >= dcPowerFloor {
+			if v, ok := s.Num(FieldDCChargingEnergyIn); ok {
+				return v, true
+			}
 		}
 	}
 	return s.Num(FieldChargeEnergyIn)
 }
 
 // FastChargerPresent reports whether DC fast charging is active. Telemetry has no
-// FastChargerPresent field, so it is derived from DC power; the Fleet API sets the
-// flag exactly when a DC cable is delivering.
+// FastChargerPresent field, so it is derived from DC power and DetailedChargeState.
 func (s Snapshot) FastChargerPresent() (bool, bool) {
 	p, ok := s.Num(FieldDCChargingPower)
 	if !ok {
 		return false, false
 	}
+	if s.explicitNotCharging() {
+		return false, true
+	}
 	return p >= dcPowerFloor, true
 }
 
+type connState struct {
+	online bool
+	at     time.Time
+}
+
 type vehicle struct {
-	mu           sync.RWMutex
-	fields       map[string]FieldValue
-	connectivity string
-	connAt       time.Time
-	connSourceAt time.Time
-	maxSourceAt  time.Time
-	lastV        time.Time
-	lastActivity time.Time
-	movingAt     time.Time
-	lastMove     time.Time
-	lastGear     string // the last valid Gear ("P", "D", "R", "N"); see SetFieldAt
-	restored     bool
+	mu             sync.RWMutex
+	fields         map[string]FieldValue
+	connectivity   string
+	connAt         time.Time
+	connSourceAt   time.Time
+	conns          map[string]connState
+	maxSourceAt    time.Time
+	lastV          time.Time
+	lastActivity   time.Time
+	movingAt       time.Time
+	movingSourceAt time.Time
+	lastMove       time.Time
+	lastGear       string // the last valid Gear ("P", "D", "R", "N"); see SetFieldAt
+	restored       bool
 }
 
 // Store is the concurrency-safe in-memory state of all known vehicles.
@@ -397,6 +411,12 @@ func (s *Store) getOrCreate(vin string) *vehicle {
 	return v
 }
 
+// FieldUpdate is one field key/value pair inside a telemetry payload.
+type FieldUpdate struct {
+	Field string
+	Value any
+}
+
 // SetField records the latest value of a telemetry field for a vehicle. The
 // vehicle is auto-registered on first sight unless excluded by the allow-list.
 func (s *Store) SetField(vin, field string, value any) {
@@ -405,72 +425,96 @@ func (s *Store) SetField(vin, field string, value any) {
 
 // SetFieldAt is SetField for a reading the car stamped at sourceAt (the
 // telemetry record's createdAt). A reading older than the one already held for
-// the field is dropped and SetFieldAt returns false. Records do not always
-// arrive in the order the car made them: while it changes networks the car can
-// hold two sockets at once, and it resends records the server did not ack. The
-// car sends Gear only when it changes, so a stale P that lands after the D was
-// never corrected and the car read parked for a whole drive (2026-10-25,
-// 2026-12-05, 2026-12-07). A zero sourceAt is taken in arrival order and keeps
-// the held SourceAt. A dropped reading still counts as received (Count) and as
-// ingest activity (LastActivity), but not as an accepted reading (LastV). It
-// returns false only for a dropped reading.
+// the field is dropped and SetFieldAt returns false.
 func (s *Store) SetFieldAt(vin, field string, value any, sourceAt time.Time) bool {
+	return s.SetFieldsAt(vin, []FieldUpdate{{Field: field, Value: value}}, sourceAt)[0]
+}
+
+// SetFieldsAt atomically records all field updates from one telemetry payload
+// under a single vehicle lock and a single gateway receipt timestamp so fields
+// in the same record never receive different wall-clock times. Returns a slice
+// aligned with updates indicating which fields were kept (true) vs dropped as
+// stale (false).
+func (s *Store) SetFieldsAt(vin string, updates []FieldUpdate, sourceAt time.Time) []bool {
+	kept := make([]bool, len(updates))
 	v := s.getOrCreate(vin)
 	if v == nil {
-		return true // excluded by the allow-list: nothing held, nothing dropped
+		for i := range kept {
+			kept[i] = true // excluded by the allow-list: nothing held, nothing dropped
+		}
+		return kept
 	}
 	v.mu.Lock()
 	now := s.now()
 	v.lastActivity = now
-	prev := v.fields[field]
-	// Never let a future wake timestamp poison SourceAt (fleet-telemetry#386).
 	if !sourceAt.IsZero() && sourceAt.After(now.Add(MaxSourceSkew)) {
 		sourceAt = time.Time{}
 	}
-	if !prev.SourceAt.IsZero() && prev.SourceAt.After(now.Add(MaxSourceSkew)) {
-		prev.SourceAt = time.Time{}
-	}
-	if isStale(sourceAt, prev.SourceAt, now) {
-		prev.Count++
-		v.fields[field] = prev
-		v.mu.Unlock()
-		return false
-	}
-	if sourceAt.IsZero() {
-		sourceAt = prev.SourceAt
-	}
-	if !sourceAt.IsZero() && (v.maxSourceAt.IsZero() || sourceAt.After(v.maxSourceAt)) {
-		v.maxSourceAt = sourceAt
-	}
-	changedAt := now
-	if !prev.UpdatedAt.IsZero() && sameValue(field, prev.Value, value) {
-		changedAt = prev.Since()
-	} else if field == FieldGear && !prev.UpdatedAt.IsZero() && (GearString(value) == "" || GearString(value) == v.lastGear) {
-		// An invalid Gear (the car shutting down after a park, or a gear it
-		// cannot read) is not a shift, and neither is the same gear coming
-		// back after one: keep when the last valid gear took effect. isDriving
-		// then still sees a P taken after the last moving speed, and a stuck P
-		// that goes invalid and is re-sent mid-drive does not end the drive.
-		changedAt = prev.Since()
-	} else if field == FieldLocation || field == FieldOdometer {
-		v.lastMove = now
-	}
-	v.fields[field] = FieldValue{Value: value, UpdatedAt: now, SourceAt: sourceAt, ChangedAt: changedAt, Count: prev.Count + 1}
-	if field == FieldGear {
-		if gs := GearString(value); gs != "" {
-			v.lastGear = gs
+	anyKept := false
+	for i, u := range updates {
+		prev := v.fields[u.Field]
+		if !prev.SourceAt.IsZero() && prev.SourceAt.After(now.Add(MaxSourceSkew)) {
+			prev.SourceAt = time.Time{}
+		}
+		if isStale(sourceAt, prev.SourceAt, now) {
+			prev.Count++
+			v.fields[u.Field] = prev
+			continue
+		}
+		kept[i] = true
+		anyKept = true
+		effSourceAt := sourceAt
+		if effSourceAt.IsZero() {
+			effSourceAt = prev.SourceAt
+		}
+		if !effSourceAt.IsZero() && (v.maxSourceAt.IsZero() || effSourceAt.After(v.maxSourceAt)) {
+			v.maxSourceAt = effSourceAt
+		}
+		changedAt := now
+		changedSourceAt := sourceAt
+		if !prev.UpdatedAt.IsZero() && sameValue(u.Field, prev.Value, u.Value) {
+			changedAt = prev.Since()
+			changedSourceAt = prev.ChangedSourceAt
+		} else if u.Field == FieldGear && !prev.UpdatedAt.IsZero() && (GearString(u.Value) == "" || GearString(u.Value) == v.lastGear) {
+			// An invalid Gear (the car shutting down after a park, or a gear it
+			// cannot read) is not a shift, and neither is the same gear coming
+			// back after one: keep when the last valid gear took effect. isDriving
+			// then still sees a P taken after the last moving speed, and a stuck P
+			// that goes invalid and is re-sent mid-drive does not end the drive.
+			changedAt = prev.Since()
+			changedSourceAt = prev.ChangedSourceAt
+		} else if u.Field == FieldLocation || u.Field == FieldOdometer {
+			v.lastMove = now
+		}
+		v.fields[u.Field] = FieldValue{
+			Value:           u.Value,
+			UpdatedAt:       now,
+			SourceAt:        effSourceAt,
+			ChangedAt:       changedAt,
+			ChangedSourceAt: changedSourceAt,
+			Count:           prev.Count + 1,
+		}
+		if u.Field == FieldGear {
+			if gs := GearString(u.Value); gs != "" {
+				v.lastGear = gs
+			}
+		}
+		if u.Field == FieldVehicleSpeed {
+			if sp, ok := ToFloat(u.Value); ok && sp >= movingSpeed {
+				v.movingAt = now
+				v.movingSourceAt = sourceAt
+			}
 		}
 	}
-	if field == FieldVehicleSpeed {
-		if sp, ok := ToFloat(value); ok && sp >= movingSpeed {
-			v.movingAt = now
-		}
+	if anyKept {
+		v.lastV = now
+		v.restored = false
 	}
-	v.lastV = now
-	v.restored = false
 	v.mu.Unlock()
-	s.changed(vin)
-	return true
+	if anyKept {
+		s.changed(vin)
+	}
+	return kept
 }
 
 // sameValue reports whether a reading repeats the held value. Gear compares
@@ -500,12 +544,16 @@ func (s *Store) SetConnectivity(vin, status string) {
 	s.SetConnectivityAt(vin, status, time.Time{})
 }
 
-// SetConnectivityAt records connectivity with the car's event timestamp when
-// available. A stale "offline" event older than newer telemetry or connectivity
-// (compared strictly in the vehicle's clock domain, never against gateway
-// receipt time) is ignored so a dying secondary socket cannot flip an active
-// car offline.
+// SetConnectivityAt records connectivity with the event timestamp when available.
 func (s *Store) SetConnectivityAt(vin, status string, sourceAt time.Time) {
+	s.SetConnectivityWithID(vin, status, sourceAt, "")
+}
+
+// SetConnectivityWithID records connectivity keyed by fleet-telemetry's
+// connectionId. A car switching networks can hold two sockets at once; an
+// offline event for one socket does not mark the car offline while another
+// live connectionId remains active.
+func (s *Store) SetConnectivityWithID(vin, status string, sourceAt time.Time, connID string) {
 	v := s.getOrCreate(vin)
 	if v == nil {
 		return
@@ -515,7 +563,44 @@ func (s *Store) SetConnectivityAt(vin, status string, sourceAt time.Time) {
 	if !sourceAt.IsZero() && sourceAt.After(now.Add(MaxSourceSkew)) {
 		sourceAt = time.Time{}
 	}
-	if status == "offline" && !sourceAt.IsZero() {
+	if connID != "" {
+		cs := v.conns[connID]
+		if !sourceAt.IsZero() && !cs.at.IsZero() && sourceAt.Before(cs.at) {
+			v.mu.Unlock()
+			return
+		}
+		if v.conns == nil {
+			v.conns = map[string]connState{}
+		}
+		ts := cs.at
+		if !sourceAt.IsZero() && (ts.IsZero() || sourceAt.After(ts)) {
+			ts = sourceAt
+		}
+		v.conns[connID] = connState{online: status == "online", at: ts}
+		if len(v.conns) > 32 {
+			for k, c := range v.conns {
+				if !c.online && k != connID {
+					delete(v.conns, k)
+				}
+			}
+		}
+		anyOnline := false
+		for _, c := range v.conns {
+			if c.online {
+				anyOnline = true
+				break
+			}
+		}
+		if status == "offline" && anyOnline {
+			v.mu.Unlock()
+			return
+		}
+		if status == "offline" && !sourceAt.IsZero() && !v.maxSourceAt.IsZero() &&
+			sourceAt.Before(v.maxSourceAt) && v.maxSourceAt.Sub(sourceAt) <= maxReorder {
+			v.mu.Unlock()
+			return
+		}
+	} else if status == "offline" && !sourceAt.IsZero() {
 		if (!v.maxSourceAt.IsZero() && sourceAt.Before(v.maxSourceAt) && v.maxSourceAt.Sub(sourceAt) <= maxReorder) ||
 			(!v.connSourceAt.IsZero() && sourceAt.Before(v.connSourceAt) && v.connSourceAt.Sub(sourceAt) <= maxReorder) {
 			v.mu.Unlock()
@@ -529,6 +614,22 @@ func (s *Store) SetConnectivityAt(vin, status string, sourceAt time.Time) {
 	}
 	v.mu.Unlock()
 	s.changed(vin)
+}
+
+// ResetConnectivityOnReconnect clears tracked connection IDs across all vehicles
+// after a ZMQ reconnect so a missed DISCONNECTED event cannot pin a car online.
+func (s *Store) ResetConnectivityOnReconnect() {
+	s.mu.RLock()
+	vehicles := make([]*vehicle, 0, len(s.vehicles))
+	for _, v := range s.vehicles {
+		vehicles = append(vehicles, v)
+	}
+	s.mu.RUnlock()
+	for _, v := range vehicles {
+		v.mu.Lock()
+		clear(v.conns)
+		v.mu.Unlock()
+	}
 }
 
 // Snapshot returns a deep-ish copy of a vehicle's current state.
@@ -546,15 +647,16 @@ func (s *Store) Snapshot(vin string) (Snapshot, bool) {
 		fields[k] = val
 	}
 	return Snapshot{
-		VIN:          vin,
-		Fields:       fields,
-		Connectivity: v.connectivity,
-		ConnAt:       v.connAt,
-		LastV:        v.lastV,
-		LastActivity: v.lastActivity,
-		MovingAt:     v.movingAt,
-		LastMove:     v.lastMove,
-		Restored:     v.restored,
+		VIN:            vin,
+		Fields:         fields,
+		Connectivity:   v.connectivity,
+		ConnAt:         v.connAt,
+		LastV:          v.lastV,
+		LastActivity:   v.lastActivity,
+		MovingAt:       v.movingAt,
+		MovingSourceAt: v.movingSourceAt,
+		LastMove:       v.lastMove,
+		Restored:       v.restored,
 	}, true
 }
 

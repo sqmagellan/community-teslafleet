@@ -58,6 +58,7 @@ type line struct {
 	Resend       bool   `json:"resend,omitempty"`
 	Dropped      bool   `json:"dropped,omitempty"`
 	Connectivity string `json:"connectivity,omitempty"`
+	ConnectionID string `json:"connection_id,omitempty"`
 }
 
 // Reading is one telemetry value as the car sent it.
@@ -94,10 +95,15 @@ func (r *Recorder) RecordReading(x Reading) {
 // RecordConnectivity appends a connectivity event ("online", "offline").
 // Safe to call with a nil *Recorder (no-op).
 func (r *Recorder) RecordConnectivity(vin, status string, createdAt time.Time) {
+	r.RecordConnectivityWithID(vin, status, createdAt, "")
+}
+
+// RecordConnectivityWithID appends a connectivity event including connectionId.
+func (r *Recorder) RecordConnectivityWithID(vin, status string, createdAt time.Time, connID string) {
 	if r == nil {
 		return
 	}
-	r.write(line{T: stamp(time.Now()), VIN: vin, Connectivity: status, CreatedAt: stamp(createdAt)})
+	r.write(line{T: stamp(time.Now()), VIN: vin, Connectivity: status, CreatedAt: stamp(createdAt), ConnectionID: connID})
 }
 
 // New opens (appends to) the JSONL file. maxMB rotates the file to <path>.1 when

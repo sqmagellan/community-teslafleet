@@ -15,17 +15,16 @@ func TestOnChange(t *testing.T) {
 	})
 	now := time.Now()
 
-	s.SetFieldAt("A", FieldSoc, 70.0, now)
-	s.SetConnectivityAt("B", "online", now)
+	s.SetFieldsAt("A", []FieldUpdate{{Field: FieldSoc, Value: 70.0}, {Field: FieldGear, Value: "P"}}, now)
+	s.SetConnectivityWithID("B", "online", now, "c1")
 	if want := []string{"A", "B"}; !slices.Equal(got, want) {
-		t.Fatalf("changes = %v, want %v (one per accepted update)", got, want)
+		t.Fatalf("changes = %v, want %v (one per record)", got, want)
 	}
 
-	// Late events and vehicles outside the allow-list must not notify.
-	s.SetFieldAt("A", FieldSoc, 69.0, now.Add(-time.Minute))
-	s.SetConnectivityAt("B", "offline", now.Add(-time.Second))
-	s.SetFieldAt("STRANGER", FieldSoc, 50.0, now)
-	s.SetConnectivityAt("STRANGER", "online", now.Add(time.Second))
+	s.SetFieldAt("A", FieldSoc, 69.0, now.Add(-time.Minute))                 // late: dropped
+	s.SetConnectivityWithID("B", "offline", now.Add(-time.Second), "c1")     // late: dropped
+	s.SetFieldAt("STRANGER", FieldSoc, 50.0, now)                            // not on the allow-list
+	s.SetConnectivityWithID("STRANGER", "online", now.Add(time.Second), "c") // not on the allow-list
 	if len(got) != 2 {
 		t.Errorf("changes = %v, want none for data the store rejected", got)
 	}

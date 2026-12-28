@@ -9,6 +9,7 @@
 package wss
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"math"
@@ -22,6 +23,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/LasseLegarth/community-teslafleet/internal/config"
+	"github.com/LasseLegarth/community-teslafleet/internal/registry"
 	"github.com/LasseLegarth/community-teslafleet/internal/store"
 	"github.com/LasseLegarth/community-teslafleet/internal/vehicledata"
 )
@@ -33,6 +35,11 @@ type Server struct {
 	log      *slog.Logger
 	upgrader websocket.Upgrader
 	interval time.Duration
+
+	mu     sync.Mutex
+	closed bool
+	conns  map[*websocket.Conn]struct{}
+	wg     sync.WaitGroup
 }
 
 func NewServer(st *store.Store, cfg *config.Config, log *slog.Logger) *Server {
@@ -43,6 +50,57 @@ func NewServer(st *store.Store, cfg *config.Config, log *slog.Logger) *Server {
 		log:      log,
 		upgrader: websocket.Upgrader{CheckOrigin: sameOriginOrNone},
 		interval: time.Second,
+		conns:    map[*websocket.Conn]struct{}{},
+	}
+}
+
+func (s *Server) addConn(conn *websocket.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	if s.conns == nil {
+		s.conns = map[*websocket.Conn]struct{}{}
+	}
+	s.conns[conn] = struct{}{}
+	s.wg.Add(1)
+	return true
+}
+
+func (s *Server) removeConn(conn *websocket.Conn) {
+	s.mu.Lock()
+	delete(s.conns, conn)
+	s.mu.Unlock()
+	s.wg.Done()
+}
+
+// Shutdown closes all active WebSocket connections without sending a WebSocket
+// close frame (TeslaMate's stream client crashes its vehicle process on a
+// server close frame) and waits for handlers to finish until ctx expires.
+func (s *Server) Shutdown(ctx context.Context) {
+	s.mu.Lock()
+	s.closed = true
+	active := make([]*websocket.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		active = append(active, c)
+	}
+	s.mu.Unlock()
+	for _, c := range active {
+		if uc := c.UnderlyingConn(); uc != nil {
+			_ = uc.Close()
+		} else {
+			_ = c.Close()
+		}
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.wg.Wait()
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
 	}
 }
 
@@ -77,7 +135,18 @@ func (s *Server) Handler() http.HandlerFunc {
 			s.log.Debug("wss upgrade failed", "err", err)
 			return
 		}
-		defer conn.Close()
+		if !s.addConn(conn) {
+			if uc := conn.UnderlyingConn(); uc != nil {
+				_ = uc.Close()
+			} else {
+				_ = conn.Close()
+			}
+			return
+		}
+		defer func() {
+			_ = conn.Close()
+			s.removeConn(conn)
+		}()
 		conn.SetReadLimit(64 * 1024)
 
 		var wmu sync.Mutex
@@ -131,7 +200,7 @@ func (s *Server) Handler() http.HandlerFunc {
 				stop := make(chan struct{})
 				pushers[m.Tag] = stop
 				pmu.Unlock()
-				go s.push(veh, m.Tag, write, stop)
+				go s.push(conn, veh, m.Tag, write, stop)
 			case "data:unsubscribe":
 				pmu.Lock()
 				if m.Tag != "" {
@@ -153,19 +222,10 @@ func (s *Server) Handler() http.HandlerFunc {
 // zero-config deployment advertises a car over HTTP and then refuses to stream
 // it, so TeslaMate never gets near-real-time drive detection.
 func (s *Server) lookupTag(tag string) (config.Vehicle, bool) {
-	if v, ok := s.byKey[tag]; ok {
-		return v, true
-	}
-	for _, vin := range s.store.VINs() {
-		v := config.AutoVehicle(vin)
-		if tag == v.VIN || tag == v.IDString() || tag == strconv.FormatInt(v.VehicleID, 10) {
-			return v, true
-		}
-	}
-	return config.Vehicle{}, false
+	return registry.Lookup(tag, s.byKey, s.cfg, s.store)
 }
 
-func (s *Server) push(veh config.Vehicle, tag string, write func(any) error, stop chan struct{}) {
+func (s *Server) push(conn *websocket.Conn, veh config.Vehicle, tag string, write func(any) error, stop chan struct{}) {
 	t := time.NewTicker(s.interval)
 	defer t.Stop()
 	var (
@@ -190,6 +250,12 @@ func (s *Server) push(veh config.Vehicle, tag string, write func(any) error, sto
 				lastD = d
 			}
 			if err := write(map[string]any{"msg_type": "data:update", "tag": tag, "value": lastCSV}); err != nil {
+				// Close underlying TCP connection so ReadMessage exits immediately on write failure.
+				if uc := conn.UnderlyingConn(); uc != nil {
+					_ = uc.Close()
+				} else {
+					_ = conn.Close()
+				}
 				return
 			}
 		}

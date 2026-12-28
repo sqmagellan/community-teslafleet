@@ -1,0 +1,11 @@
+{
+  "note": "Gear and speed from a recorded park, cut with cmd/replaycut. The cut starts in D. TeslaMate ended the drive within one second of the shift to P. The companion test delays the last two pre-park speed readings to exercise out-of-order delivery.",
+  "vin": "5YJ3TESTVIN000001",
+  "driving": [
+    {
+      "from": "2026-01-01T00:00:00Z",
+      "to": "2026-01-01T00:01:34.976712Z"
+    }
+  ],
+  "tolerance_s": 2
+}

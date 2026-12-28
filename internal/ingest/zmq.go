@@ -64,11 +64,12 @@ type Consumer struct {
 func (c *Consumer) Connected() bool { return c.connected.Load() }
 
 type zmqEnvelope struct {
-	Vin       string          `json:"vin"`
-	CreatedAt string          `json:"createdAt"`
-	IsResend  bool            `json:"isResend"`
-	Status    string          `json:"status"`
-	Data      json.RawMessage `json:"data"`
+	Vin          string          `json:"vin"`
+	CreatedAt    string          `json:"createdAt"`
+	IsResend     bool            `json:"isResend"`
+	Status       string          `json:"status"`
+	ConnectionID string          `json:"connectionId"`
+	Data         json.RawMessage `json:"data"`
 }
 
 type vDatum struct {
@@ -84,9 +85,10 @@ type vPayload struct {
 }
 
 type connPayload struct {
-	Vin       string `json:"vin"`
-	Status    string `json:"status"`
-	CreatedAt string `json:"createdAt"`
+	Vin          string `json:"vin"`
+	Status       string `json:"status"`
+	CreatedAt    string `json:"createdAt"`
+	ConnectionID string `json:"connectionId"`
 }
 
 func NewConsumer(cfg config.Ingest, st *store.Store, rec *recorder.Recorder, log *slog.Logger) *Consumer {
@@ -94,27 +96,21 @@ func NewConsumer(cfg config.Ingest, st *store.Store, rec *recorder.Recorder, log
 	return &Consumer{addr: cfg.ZMQAddr, store: st, rec: rec, log: log, ctx: ctx, cancel: cancel, seenVINs: map[string]bool{}}
 }
 
-// Start dials the fleet-telemetry PUB socket and begins consuming. If the stream
-// isn't reachable yet (fleet-telemetry not up, DNS not resolving, network blip), it
-// does NOT fail — it keeps retrying in the background with backoff and starts
-// consuming once connected. A telemetry gateway must survive its upstream being
-// temporarily unavailable rather than crash-loop.
+// Start dials the fleet-telemetry PUB socket asynchronously in the background
+// so an unreachable or dropping stream never stalls startup.
 func (c *Consumer) Start() error {
-	if err := c.dial(); err != nil {
-		c.log.Warn("zmq ingest not reachable yet — retrying in background", "addr", c.addr, "err", err)
-		c.wg.Add(1)
-		go func() {
-			defer c.wg.Done()
-			if !c.reconnect() { // blocks (with backoff) until connected or ctx cancelled
-				return
-			}
-			c.loop()
-		}()
-		return nil
-	}
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
+		if err := c.dial(); err != nil {
+			if c.ctx.Err() != nil {
+				return
+			}
+			c.log.Warn("zmq ingest not reachable yet, retrying in background", "addr", c.addr, "err", err)
+			if !c.reconnect() {
+				return
+			}
+		}
 		c.loop()
 	}()
 	return nil
@@ -127,13 +123,19 @@ func (c *Consumer) dial() error {
 	var err error
 	for attempt := 0; attempt < 5; attempt++ {
 		if c.ctx.Err() != nil {
+			_ = sub.Close()
 			return c.ctx.Err()
 		}
 		if err = sub.Dial(c.addr); err == nil {
 			break
 		}
 		c.log.Warn("zmq dial retry", "addr", c.addr, "err", err)
-		time.Sleep(2 * time.Second)
+		select {
+		case <-c.ctx.Done():
+			_ = sub.Close()
+			return c.ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
 	}
 	if err != nil {
 		_ = sub.Close()
@@ -155,6 +157,7 @@ func (c *Consumer) dial() error {
 func (c *Consumer) reconnect() bool {
 	c.connected.Store(false)
 	c.closeSocket()
+	c.store.ResetConnectivityOnReconnect()
 	backoff := time.Second
 	for {
 		if c.ctx.Err() != nil {
@@ -295,7 +298,7 @@ func (c *Consumer) handle(msg zmq4.Msg) {
 		return
 	}
 	if env.Status != "" {
-		c.applyConnectivity(connPayload{Vin: env.Vin, Status: env.Status, CreatedAt: env.CreatedAt})
+		c.applyConnectivity(connPayload{Vin: env.Vin, Status: env.Status, CreatedAt: env.CreatedAt, ConnectionID: env.ConnectionID})
 		return
 	}
 	c.log.Debug("zmq message matched no known shape")
@@ -324,30 +327,38 @@ func (c *Consumer) applyV(p vPayload) {
 		c.log.Warn("telemetry timestamp ahead of clock; applying in arrival order",
 			"vin", p.Vin, "created_at", p.CreatedAt, "skew", created.Sub(c.store.Now()).Round(time.Second))
 	}
-	var stale []string
-	arrived := c.store.Now() // one receive time for the whole record, as the store saw it
+	updates := make([]store.FieldUpdate, 0, len(p.Data))
 	for _, d := range p.Data {
 		if d.Key == "" {
 			continue
 		}
 		if val, ok := extractValue(d.Value); ok {
-			kept := c.store.SetFieldAt(p.Vin, d.Key, val, created)
-			c.rec.RecordReading(recorder.Reading{VIN: p.Vin, Field: d.Key, Value: val, At: arrived,
-				CreatedAt: created, Resend: p.IsResend, Dropped: !kept})
-			if !kept {
-				if d.Key == store.FieldLocation {
-					stale = append(stale, d.Key)
-				} else {
-					stale = append(stale, fmt.Sprintf("%s=%v", d.Key, val))
-				}
-				continue
-			}
-			// Do not log raw GPS coordinates; redact the Location value.
-			if d.Key == store.FieldLocation {
-				c.log.Debug("telemetry", "vin", p.Vin, "field", d.Key, "value", "<redacted>")
+			updates = append(updates, store.FieldUpdate{Field: d.Key, Value: val})
+		}
+	}
+	if len(updates) == 0 {
+		return
+	}
+	var stale []string
+	arrived := c.store.Now() // one receive time for the whole record, as the store saw it
+	kept := c.store.SetFieldsAt(p.Vin, updates, created)
+	for i, u := range updates {
+		c.rec.RecordReading(recorder.Reading{VIN: p.Vin, Field: u.Field, Value: u.Value, At: arrived,
+			CreatedAt: created, Resend: p.IsResend, Dropped: !kept[i]})
+		location := u.Field == store.FieldLocation || u.Field == store.FieldOriginLocation || u.Field == store.FieldDestinationLocation
+		if !kept[i] {
+			if location {
+				stale = append(stale, u.Field)
 			} else {
-				c.log.Debug("telemetry", "vin", p.Vin, "field", d.Key, "value", val)
+				stale = append(stale, fmt.Sprintf("%s=%v", u.Field, u.Value))
 			}
+			continue
+		}
+		// Keep coordinates in vehicle state and out of logs.
+		if location {
+			c.log.Debug("telemetry", "vin", p.Vin, "field", u.Field, "value", "<redacted>")
+		} else {
+			c.log.Debug("telemetry", "vin", p.Vin, "field", u.Field, "value", u.Value)
 		}
 	}
 	if len(stale) > 0 {
@@ -383,9 +394,9 @@ func (c *Consumer) applyConnectivity(p connPayload) {
 		status = strings.ToLower(p.Status)
 	}
 	created, _ := time.Parse(time.RFC3339Nano, p.CreatedAt)
-	c.store.SetConnectivityAt(p.Vin, status, created)
-	c.rec.RecordConnectivity(p.Vin, status, created)
-	c.log.Info("connectivity", "vin", p.Vin, "status", status)
+	c.store.SetConnectivityWithID(p.Vin, status, created, p.ConnectionID)
+	c.rec.RecordConnectivityWithID(p.Vin, status, created, p.ConnectionID)
+	c.log.Info("connectivity", "vin", p.Vin, "status", status, "connection_id", p.ConnectionID)
 }
 
 // extractValue pulls the single variant out of a protojson Value object.

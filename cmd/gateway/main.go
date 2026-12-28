@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"flag"
 	"log/slog"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"github.com/LasseLegarth/community-teslafleet/internal/commands"
 	"github.com/LasseLegarth/community-teslafleet/internal/config"
 	"github.com/LasseLegarth/community-teslafleet/internal/fleetapi"
+	"github.com/LasseLegarth/community-teslafleet/internal/fsutil"
 	"github.com/LasseLegarth/community-teslafleet/internal/hadiscovery"
 	"github.com/LasseLegarth/community-teslafleet/internal/ingest"
 	"github.com/LasseLegarth/community-teslafleet/internal/onboard"
@@ -211,6 +213,18 @@ func main() {
 	defer consumer.Stop()
 
 	// Command relay (optional): HA buttons/switches → signed Tesla commands.
+	// Track which vehicles had no configured display name (DisplayName == VIN)
+	// BEFORE applying the disk cache, then load cached names synchronously before
+	// HA/WSS/FleetAPI start so topic slugs are stable from tick 0.
+	var autoNamedVINs []string
+	for _, v := range cfg.Vehicles {
+		if v.DisplayName == v.VIN {
+			autoNamedVINs = append(autoNamedVINs, v.VIN)
+		}
+	}
+	nameCachePath := displayNameCachePath(cfg)
+	applyCachedDisplayNames(&cfg, nameCachePath, log)
+
 	var relay *commands.Relay
 	if cfg.Commands.Enabled {
 		relay = commands.NewRelay(cfg.Commands, vins, st, log)
@@ -224,27 +238,27 @@ func main() {
 		go func(r *commands.Relay) {
 			var err error
 			for i := 0; i < 6; i++ {
+				if ctx.Err() != nil {
+					return
+				}
 				if err = r.ProbeProxy(); err == nil {
 					log.Info("command proxy reachable over TLS", "proxy", cfg.Commands.ProxyURL,
 						"verified", !cfg.Commands.ProxyInsecureSkipVerify)
 					return
 				}
-				time.Sleep(5 * time.Second)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(5 * time.Second):
+				}
 			}
 			log.Error("command proxy NOT reachable; commands will fail", "proxy", cfg.Commands.ProxyURL, "err", err)
 		}(relay)
-		// Auto-name each vehicle from the Fleet API (display_name) so the HA device
-		// is "Tesla - <name>" instead of the VIN. Only when not explicitly named.
-		for i := range cfg.Vehicles {
-			if cfg.Vehicles[i].DisplayName != cfg.Vehicles[i].VIN {
-				continue
-			}
-			if dn, err := relay.VehicleDisplayName(cfg.Vehicles[i].VIN); err == nil && dn != "" {
-				cfg.Vehicles[i].DisplayName = "Tesla - " + dn
-				log.Info("auto-named vehicle", "name", cfg.Vehicles[i].DisplayName)
-			} else if err != nil {
-				log.Warn("could not fetch vehicle display name; keeping default", "err", err)
-			}
+		if nameCachePath != "" && len(autoNamedVINs) > 0 {
+			refreshDisplayNamesSync(ctx, relay, &cfg, nameCachePath, autoNamedVINs, log)
+			go refreshDisplayNames(ctx, relay, nameCachePath, autoNamedVINs, log)
+		} else if len(autoNamedVINs) > 0 {
+			refreshDisplayNamesSync(ctx, relay, &cfg, "", autoNamedVINs, log)
 		}
 	}
 
@@ -324,6 +338,7 @@ func main() {
 
 	// Fleet API emulator + legacy WSS streaming (both TeslaMate-facing, same port).
 	var srv *http.Server
+	var wssSrv *wss.Server
 	if cfg.FleetAPI.Enabled {
 		api := fleetapi.NewServer(st, &cfg, tmpls, relay, cfg.Commands.EnrollFile, log)
 		api.SetIngestHealth(consumer) // /healthz reports the real ingest link
@@ -331,9 +346,8 @@ func main() {
 			api.SetTelemetryConfigStatus(tcfgWatch)
 		}
 		router := api.Routes()
-		wssSrv := wss.NewServer(st, &cfg, log)
-		router.Handle("/streaming/*", wssSrv.Handler())
-		router.Handle("/streaming", wssSrv.Handler())
+		wssSrv = wss.NewServer(st, &cfg, log)
+		registerStreaming(router, wssSrv.Handler())
 		srv = &http.Server{
 			Addr:    cfg.HTTP.Listen,
 			Handler: router,
@@ -353,7 +367,13 @@ func main() {
 
 	<-ctx.Done()
 	log.Info("shutting down")
-	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Ordered shutdown: stop ZMQ ingest first, flush state.json immediately so
+	// no accepted record is lost, then tear down HTTP/WSS/MQTT/children in parallel.
+	consumer.Stop()
+	cancelPersist()
+	waitBackground(&bg, log)
+
+	sctx, scancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer scancel()
 	var shutWG sync.WaitGroup
 	for _, s := range []*http.Server{srv, osrv, wksrv} {
@@ -365,6 +385,35 @@ func main() {
 			}(s)
 		}
 	}
+	if wssSrv != nil {
+		shutWG.Add(1)
+		go func() {
+			defer shutWG.Done()
+			wssSrv.Shutdown(sctx)
+		}()
+	}
+	if publisher != nil {
+		shutWG.Add(1)
+		go func() {
+			defer shutWG.Done()
+			publisher.Stop()
+		}()
+	}
+	if rec != nil {
+		shutWG.Add(1)
+		go func() {
+			defer shutWG.Done()
+			rec.Close()
+		}()
+	}
+	if sup != nil {
+		shutWG.Add(1)
+		go func() {
+			defer shutWG.Done()
+			log.Info("waiting for supervised processes to stop")
+			sup.Wait()
+		}()
+	}
 	if relay != nil {
 		shutWG.Add(1)
 		go func() {
@@ -375,10 +424,6 @@ func main() {
 		}()
 	}
 	shutWG.Wait()
-	if sup != nil {
-		log.Info("waiting for supervised processes to stop")
-		sup.Wait()
-	}
 }
 
 // waitBackground waits for goroutines that flush something on the way out —
@@ -442,4 +487,132 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+func displayNameCachePath(cfg config.Config) string {
+	switch {
+	case cfg.Onboard.DataDir != "":
+		return filepath.Join(cfg.Onboard.DataDir, "display-names.json")
+	case cfg.State.SnapshotPath != "":
+		return filepath.Join(filepath.Dir(cfg.State.SnapshotPath), "display-names.json")
+	case cfg.Commands.TokenCache != "":
+		return filepath.Join(filepath.Dir(cfg.Commands.TokenCache), "display-names.json")
+	default:
+		return ""
+	}
+}
+
+func applyCachedDisplayNames(cfg *config.Config, path string, log *slog.Logger) {
+	if path == "" {
+		return
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var names map[string]string
+	if err := json.Unmarshal(b, &names); err != nil {
+		log.Warn("display name cache unreadable", "path", path, "err", err)
+		return
+	}
+	for i := range cfg.Vehicles {
+		if cfg.Vehicles[i].DisplayName != cfg.Vehicles[i].VIN {
+			continue
+		}
+		if dn := strings.TrimSpace(names[cfg.Vehicles[i].VIN]); dn != "" {
+			cfg.Vehicles[i].DisplayName = "Tesla - " + dn
+			log.Info("loaded cached vehicle name", "name", cfg.Vehicles[i].DisplayName)
+		}
+	}
+}
+
+// refreshDisplayNamesSync resolves uncached auto-named vehicles with a short
+// bounded timeout BEFORE HA discovery starts so first-run / add-on installs use
+// the real vehicle name from tick 0 without stalling boot if Tesla is down.
+func refreshDisplayNamesSync(ctx context.Context, relay *commands.Relay, cfg *config.Config, path string, autoNamedVINs []string, log *slog.Logger) {
+	isAuto := make(map[string]bool, len(autoNamedVINs))
+	for _, vin := range autoNamedVINs {
+		isAuto[vin] = true
+	}
+	names := map[string]string{}
+	if path != "" {
+		if b, err := os.ReadFile(path); err == nil {
+			_ = json.Unmarshal(b, &names)
+			if names == nil {
+				names = map[string]string{}
+			}
+		}
+	}
+	changed := false
+	for i := range cfg.Vehicles {
+		v := &cfg.Vehicles[i]
+		if !isAuto[v.VIN] || v.DisplayName != v.VIN {
+			continue
+		}
+		fctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		dn, err := relay.VehicleDisplayNameContext(fctx, v.VIN)
+		cancel()
+		if err != nil {
+			log.Warn("could not fetch vehicle display name at startup; keeping default", "vin", v.VIN, "err", err)
+			continue
+		}
+		dn = strings.TrimSpace(dn)
+		if dn != "" {
+			v.DisplayName = "Tesla - " + dn
+			log.Info("resolved vehicle name", "name", v.DisplayName)
+			if names[v.VIN] != dn {
+				names[v.VIN] = dn
+				changed = true
+			}
+		}
+	}
+	if changed && path != "" {
+		if b, err := json.MarshalIndent(names, "", "  "); err == nil {
+			if err := fsutil.AtomicWrite(path, b, 0o600); err != nil {
+				log.Warn("display name cache write failed", "path", path, "err", err)
+			}
+		}
+	}
+}
+
+func refreshDisplayNames(ctx context.Context, relay *commands.Relay, path string, vins []string, log *slog.Logger) {
+	names := map[string]string{}
+	if b, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(b, &names)
+		if names == nil {
+			names = map[string]string{}
+		}
+	}
+	changed := false
+	for _, vin := range vins {
+		if ctx.Err() != nil {
+			return
+		}
+		dn, err := relay.VehicleDisplayName(vin)
+		if err != nil {
+			log.Warn("could not fetch vehicle display name; keeping default", "vin", vin, "err", err)
+			continue
+		}
+		dn = strings.TrimSpace(dn)
+		if dn != "" && names[vin] != dn {
+			names[vin] = dn
+			changed = true
+			log.Info("cached vehicle display name for next start", "vin", vin, "name", dn)
+		}
+	}
+	if !changed {
+		return
+	}
+	b, err := json.MarshalIndent(names, "", "  ")
+	if err != nil {
+		return
+	}
+	if err := fsutil.AtomicWrite(path, b, 0o600); err != nil {
+		log.Warn("display name cache write failed", "path", path, "err", err)
+	}
+}
+
+func registerStreaming(router interface{ Handle(string, http.Handler) }, handler http.Handler) {
+	router.Handle("/streaming/*", handler)
+	router.Handle("/streaming", handler)
 }
