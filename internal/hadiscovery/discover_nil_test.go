@@ -25,6 +25,8 @@ type recordingClient struct {
 	published map[string][]byte
 }
 
+func (c *recordingClient) IsConnectionOpen() bool { return true }
+
 func (c *recordingClient) Publish(topic string, _ byte, _ bool, payload any) paho.Token {
 	c.published[topic], _ = payload.([]byte)
 	return doneToken{}

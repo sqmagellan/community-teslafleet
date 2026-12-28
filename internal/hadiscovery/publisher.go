@@ -19,7 +19,7 @@ import (
 )
 
 // Publisher connects to Home Assistant's MQTT broker, publishes retained
-// auto-discovery configs once, then publishes per-VIN state on a ticker.
+// auto-discovery configs once, then publishes state on changes and on a ticker.
 type Publisher struct {
 	client   paho.Client
 	cfg      *config.Config
@@ -30,6 +30,9 @@ type Publisher struct {
 	dispatch *commands.Dispatcher // per-car command queue; nil when relay is nil
 	interval time.Duration
 	stop     chan struct{}
+	stopMu   sync.Mutex
+	stopped  bool
+	wg       sync.WaitGroup
 
 	// discovered tracks generic per-field discovery already published, keyed by
 	// VIN -> telemetry field name, so each generic sensor is announced once.
@@ -70,14 +73,17 @@ type Publisher struct {
 
 	// lastState is the last state document published per VIN; sticky lists the keys
 	// carried forward from it when a tick's document lacks them (see carryForward).
-	// lastStateBytes/lastStateAt/lastTrackers skip redundant publishes while idle.
+	// lastStateBytes/lastStateAt skip redundant publishes. lastSent limits bursts.
 	// Only touched from the single publishState goroutine, so no lock is needed.
 	lastState      map[string]map[string]any
 	lastStateBytes map[string][]byte
 	lastStateAt    map[string]time.Time
-	lastTrackers   map[string]map[string][]byte
+	lastSent       map[string]time.Time
 	lastPubGen     uint64
 	sticky         []string
+
+	changes  changeQueue
+	trackers trackerQueue
 }
 
 // stateRefreshInterval bounds how long an unchanged QoS-0 state payload is
@@ -91,7 +97,7 @@ func NewPublisher(cfg *config.Config, st *store.Store, relay *commands.Relay, lo
 	}
 	var dispatch *commands.Dispatcher
 	if relay != nil {
-		dispatch = commands.NewDispatcher(relay.Handle, commands.Limits{
+		dispatch = commands.NewRelayDispatcher(relay, commands.Limits{
 			PerKeyPerHour:   cfg.Commands.MaxCommandsPerHour,
 			DuplicateWindow: time.Duration(cfg.Commands.DuplicateWindowSeconds) * time.Second,
 		}, log)
@@ -112,8 +118,10 @@ func NewPublisher(cfg *config.Config, st *store.Store, relay *commands.Relay, lo
 		lastState:      map[string]map[string]any{},
 		lastStateBytes: map[string][]byte{},
 		lastStateAt:    map[string]time.Time{},
-		lastTrackers:   map[string]map[string][]byte{},
+		lastSent:       map[string]time.Time{},
 		sticky:         stickyKeys(cfg.Commands),
+		changes:        changeQueue{wake: make(chan struct{}, 1)},
+		trackers:       trackerQueue{wake: make(chan struct{}, 1)},
 	}
 }
 
@@ -159,6 +167,19 @@ func carryForwardSkip(st, prev map[string]any, keys []string, skip map[string]bo
 	}
 }
 
+func (p *Publisher) connected() bool {
+	return p.client != nil && p.client.IsConnectionOpen()
+}
+
+func (p *Publisher) isStopped() bool {
+	select {
+	case <-p.stop:
+		return true
+	default:
+		return false
+	}
+}
+
 func (p *Publisher) Start() error {
 	opts := paho.NewClientOptions().
 		AddBroker(p.cfg.HA.Broker).
@@ -167,31 +188,49 @@ func (p *Publisher) Start() error {
 		SetCleanSession(true).
 		SetConnectRetry(true).
 		SetConnectRetryInterval(5*time.Second).
+		SetWriteTimeout(5*time.Second).
 		// Last Will and Testament: the broker publishes this if we vanish without a
 		// clean disconnect (crash, OOM, container kill, network partition), which is
 		// exactly the case where HA would otherwise keep showing stale values.
 		SetWill(p.availabilityTopic(), payloadUnavailable, 1, true).
 		SetOnConnectHandler(func(c paho.Client) {
-			// Retained "online" first: publishing state before availability would
-			// briefly show live values under a stale "offline".
-			c.Publish(p.availabilityTopic(), 1, true, payloadAvailable)
-			// Re-announce on every (re)connect so discovery survives a broker restart.
-			p.resetAnnounced()
-			// Run discovery and subscribe off Paho's synchronous connect callback so
-			// a slow or dropping broker never blocks reconnect handling.
+			p.stopMu.Lock()
+			if p.stopped {
+				p.stopMu.Unlock()
+				return
+			}
+			p.wg.Add(1)
+			p.stopMu.Unlock()
+			// Run availability, discovery, and subscribe in a Stop()-tracked
+			// goroutine so Stop() cannot publish "offline" before "online".
 			go func() {
+				defer p.wg.Done()
+				if p.isStopped() || !p.connected() {
+					return
+				}
+				// Retained "online" first: publishing state before availability would
+				// briefly show live values under a stale "offline".
+				if tok := c.Publish(p.availabilityTopic(), 1, true, payloadAvailable); tok != nil {
+					_ = p.waitToken(tok, 5*time.Second)
+				}
+				// Re-announce on every (re)connect so discovery survives a broker restart.
+				p.resetAnnounced()
+				if p.isStopped() || !p.connected() {
+					return
+				}
 				if p.relay != nil {
 					topic := p.cfg.HA.StateTopicBase + "/+/cmd/+/set"
 					tok := c.Subscribe(topic, 1, p.handleCommand)
-					if !tok.WaitTimeout(10 * time.Second) {
-						p.log.Error("command subscribe timed out", "topic", topic)
-					} else if tok.Error() != nil {
-						p.log.Error("command subscribe failed", "topic", topic, "err", tok.Error())
+					if err := p.waitToken(tok, 10*time.Second); err != nil {
+						p.log.Error("command subscribe failed", "topic", topic, "err", err)
 					} else {
 						p.log.Info("command relay subscribed", "topic", topic)
 					}
 				}
 				for _, v := range p.effectiveVehicles() {
+					if p.isStopped() || !p.connected() {
+						return
+					}
 					p.ensureAnnounced(v)
 				}
 				p.log.Info("ha discovery published", "broker", p.cfg.HA.Broker)
@@ -214,31 +253,73 @@ func (p *Publisher) Start() error {
 	} else if err := tok.Error(); err != nil {
 		return err
 	}
-	go p.loop()
+	p.run()
 	return nil
 }
 
+// run starts the goroutines that publish until Stop.
+func (p *Publisher) run() {
+	p.wg.Go(p.loop)
+	p.wg.Go(p.trackerLoop)
+}
+
 func (p *Publisher) Stop() {
-	close(p.stop)
+	p.stopMu.Lock()
+	if p.stopped {
+		p.stopMu.Unlock()
+		return
+	}
+	p.stopped = true
+	if p.stop != nil {
+		close(p.stop)
+	}
+	p.stopMu.Unlock()
+	p.wg.Wait()
 	// A clean DISCONNECT tells the broker not to send the will, so a graceful stop
 	// has to publish the offline payload itself -- otherwise the tidy shutdown path
 	// is the one that leaves every HA entity looking available with values frozen at
 	// the moment we exited.
-	if tok := p.client.Publish(p.availabilityTopic(), 1, true, payloadUnavailable); !tok.WaitTimeout(2 * time.Second) {
-		p.log.Warn("publishing offline availability timed out")
+	if p.connected() {
+		if tok := p.client.Publish(p.availabilityTopic(), 1, true, payloadUnavailable); !tok.WaitTimeout(2 * time.Second) {
+			p.log.Warn("publishing offline availability timed out")
+		}
 	}
-	p.client.Disconnect(250)
+	if p.client != nil {
+		p.client.Disconnect(250)
+	}
 }
 
+// loop publishes a car's state stateDebounce after it changes. The ticker stays
+// for what no telemetry announces: state derived from elapsed time, the periodic
+// refresh, discovery to repeat, and anything published while disconnected.
 func (p *Publisher) loop() {
-	t := time.NewTicker(p.interval)
-	defer t.Stop()
+	defer p.store.OnChange(p.changes.add)()
+	tick := time.NewTicker(p.interval)
+	defer tick.Stop()
+	due := time.NewTimer(p.interval) // when a queued car may be published
+	defer due.Stop()
 	for {
 		select {
 		case <-p.stop:
 			return
-		case <-t.C:
-			p.publishState()
+		case <-tick.C:
+			now := time.Now()
+			p.publishState(func(vin string) bool {
+				if now.Sub(p.lastSent[vin]) < minStateGap {
+					return false // if it changed since, it is queued
+				}
+				p.changes.done(vin)
+				return true
+			})
+		case <-p.changes.wake:
+		case <-due.C:
+		}
+		ready, next := p.changes.take(time.Now(), p.lastSent)
+		if len(ready) > 0 {
+			p.publishState(func(vin string) bool { return ready[vin] })
+		}
+		if next > 0 {
+			due.Reset(next)
 		}
 	}
 }
@@ -462,19 +543,12 @@ var trackerSpecs = []struct{ topic, latKey, lonKey string }{
 	{"origin", "origin_latitude", "origin_longitude"},
 }
 
-// publishTrackers publishes each known GPS position to its own RETAINED topic as
+// queueTrackers queues each known GPS position for its own RETAINED topic as
 // {latitude, longitude, gps_accuracy}, so the device_tracker has coordinates that
-// survive reconnects. Unchanged payloads are skipped; when destination or origin
-// disappears (navigation ended), its retained topic is cleared.
-func (p *Publisher) publishTrackers(vin, pubID string, st map[string]any) {
-	if p.lastTrackers == nil {
-		p.lastTrackers = map[string]map[string][]byte{}
-	}
-	cache := p.lastTrackers[vin]
-	if cache == nil {
-		cache = map[string][]byte{}
-		p.lastTrackers[vin] = cache
-	}
+// survive reconnects. When destination or origin disappears (navigation ended),
+// its retained topic is cleared, and so it is once per connection while absent,
+// in case navigation ended while the gateway was away.
+func (p *Publisher) queueTrackers(pubID string, st map[string]any) {
 	for _, t := range trackerSpecs {
 		topic := p.trackerTopic(pubID, t.topic)
 		if !validMQTTTopic(topic) {
@@ -484,15 +558,7 @@ func (p *Publisher) publishTrackers(vin, pubID string, st map[string]any) {
 		lon, okLon := st[t.lonKey]
 		if !okLat || !okLon {
 			if t.topic != "location" {
-				// Clear whenever we have not yet cleared in this connection
-				// generation (handles restart/reconnect after navigation ended)
-				// or when transitioning from a non-empty payload to absent.
-				if prev, seen := cache[t.topic]; !seen || len(prev) > 0 {
-					tok := p.client.Publish(topic, 1, true, []byte{})
-					if tok.WaitTimeout(5*time.Second) && tok.Error() == nil {
-						cache[t.topic] = []byte{}
-					}
-				}
+				p.trackers.set(topic, []byte{})
 			}
 			continue
 		}
@@ -500,13 +566,7 @@ func (p *Publisher) publishTrackers(vin, pubID string, st map[string]any) {
 		if err != nil {
 			continue
 		}
-		if bytes.Equal(cache[t.topic], payload) {
-			continue
-		}
-		tok := p.client.Publish(topic, 1, true, payload) // retained QoS1
-		if tok.WaitTimeout(5*time.Second) && tok.Error() == nil {
-			cache[t.topic] = payload
-		}
+		p.trackers.set(topic, payload)
 	}
 }
 
@@ -555,15 +615,31 @@ func validMQTTTopic(topic string) bool {
 	return true
 }
 
-func (p *Publisher) publishState() {
+// publishState publishes the state of the cars that include accepts, where it
+// changed or is due for a refresh.
+func (p *Publisher) publishState(include func(vin string) bool) {
+	if !p.connected() || p.isStopped() {
+		return
+	}
 	if gen := p.generation(); gen != p.lastPubGen {
 		p.lastStateBytes = map[string][]byte{}
 		p.lastStateAt = map[string]time.Time{}
-		p.lastTrackers = map[string]map[string][]byte{}
+		p.trackers.reset()
 		p.lastPubGen = gen
 	}
+	defer func() {
+		if len(p.trackers.unsent()) > 0 {
+			signal(p.trackers.wake)
+		}
+	}()
 	now := p.store.Now()
 	for _, v := range p.effectiveVehicles() {
+		if !p.connected() || p.isStopped() {
+			return
+		}
+		if !include(v.VIN) {
+			continue
+		}
 		// Announce device-level discovery for any vehicle that appeared on the stream
 		// after the last (re)connect, so a zero-config gateway lights up in HA.
 		p.ensureAnnounced(v)
@@ -588,10 +664,11 @@ func (p *Publisher) publishState() {
 				p.client.Publish(stateTopic, 0, true, payload)
 				p.lastStateBytes[v.VIN] = payload
 				p.lastStateAt[v.VIN] = now
+				p.lastSent[v.VIN] = time.Now()
 			}
 		}
 		// Dedicated retained GPS topics for the device_trackers.
-		p.publishTrackers(v.VIN, pubID, st)
+		p.queueTrackers(pubID, st)
 	}
 }
 
@@ -602,6 +679,9 @@ func (p *Publisher) discoverNewFields(v config.Vehicle, snap store.Snapshot) {
 	var dev, origin map[string]any
 	gen := p.generation()
 	for name, fv := range snap.Fields {
+		if p.isStopped() {
+			return
+		}
 		if p.fieldDiscovered(v.VIN, name) || p.covered[name] {
 			continue
 		}
@@ -660,7 +740,7 @@ func (p *Publisher) discoverNewFields(v config.Vehicle, snap store.Snapshot) {
 			if !alreadyCleared {
 				oldTopic := fmt.Sprintf("%s/%s/%s/raw_%s/config", p.cfg.HA.DiscoveryPrefix, component, p.pubID(v), name)
 				if validMQTTTopic(oldTopic) {
-					if tok := p.client.Publish(oldTopic, 1, true, []byte{}); tok.WaitTimeout(5*time.Second) && tok.Error() == nil {
+					if tok := p.client.Publish(oldTopic, 1, true, []byte{}); p.waitToken(tok, 5*time.Second) == nil {
 						p.annMu.Lock()
 						if p.rawCleared == nil {
 							p.rawCleared = map[string]bool{}
@@ -684,12 +764,8 @@ func (p *Publisher) discoverNewFields(v config.Vehicle, snap store.Snapshot) {
 		}
 		// Retained QoS1 so HA keeps the entity definition across restarts.
 		tok := p.client.Publish(topic, 1, true, payload)
-		if !tok.WaitTimeout(10 * time.Second) {
-			p.log.Error("generic discovery publish timed out", "topic", topic)
-			continue
-		}
-		if tok.Error() != nil {
-			p.log.Error("generic discovery publish failed", "topic", topic, "err", tok.Error())
+		if err := p.waitToken(tok, 10*time.Second); err != nil {
+			p.log.Error("generic discovery publish failed", "topic", topic, "err", err)
 			continue
 		}
 		p.markFieldDiscoveredIn(gen, v.VIN, name)
@@ -818,6 +894,9 @@ func (p *Publisher) markRetiredCleared(id string) {
 func (p *Publisher) publishVehicleDiscovery(v config.Vehicle) error {
 	const pubTimeout = 10 * time.Second
 	publish := func(topic string, cfg map[string]any) error {
+		if p.isStopped() {
+			return fmt.Errorf("publisher stopping")
+		}
 		if !validMQTTTopic(topic) {
 			return fmt.Errorf("invalid mqtt topic %q", topic)
 		}
@@ -831,10 +910,7 @@ func (p *Publisher) publishVehicleDiscovery(v config.Vehicle) error {
 			}
 		}
 		tok := p.client.Publish(topic, 1, true, payload)
-		if !tok.WaitTimeout(pubTimeout) {
-			return fmt.Errorf("publish %s timed out", topic)
-		}
-		if err := tok.Error(); err != nil {
+		if err := p.waitToken(tok, pubTimeout); err != nil {
 			return fmt.Errorf("publish %s: %w", topic, err)
 		}
 		return nil
@@ -849,11 +925,7 @@ func (p *Publisher) publishVehicleDiscovery(v config.Vehicle) error {
 		var clearErr error
 		for _, topic := range retiredTopics(p.cfg.HA.DiscoveryPrefix, id) {
 			tok := p.client.Publish(topic, 1, true, []byte{})
-			if !tok.WaitTimeout(pubTimeout) {
-				clearErr = fmt.Errorf("clear %s timed out", topic)
-				break
-			}
-			if err := tok.Error(); err != nil {
+			if err := p.waitToken(tok, pubTimeout); err != nil {
 				clearErr = fmt.Errorf("clear %s: %w", topic, err)
 				break
 			}
@@ -894,6 +966,25 @@ func (p *Publisher) publishVehicleDiscovery(v config.Vehicle) error {
 		}
 	}
 	return firstErr
+}
+
+func (p *Publisher) waitToken(tok paho.Token, timeout time.Duration) error {
+	if p.stop == nil {
+		if !tok.WaitTimeout(timeout) {
+			return fmt.Errorf("publish timed out")
+		}
+		return tok.Error()
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-p.stop:
+		return fmt.Errorf("publisher stopping")
+	case <-tok.Done():
+		return tok.Error()
+	case <-timer.C:
+		return fmt.Errorf("publish timed out")
+	}
 }
 
 // handleCommand routes an HA command message (topic tgw/<vin>/cmd/<key>/set) to the relay.

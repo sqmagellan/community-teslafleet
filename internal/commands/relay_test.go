@@ -25,6 +25,7 @@ func TestIsAsleepErr(t *testing.T) {
 	}{
 		{"nil", nil, false},
 		{"observed proxy 500", fmt.Errorf(`status 500: {"response":null,"error":"vehicle unavailable: vehicle is offline or asleep","error_description":""}`), true},
+		{"ambiguous failure", fmt.Errorf("status 503: vehicle unavailable"), false},
 		{"bad request", fmt.Errorf("status 400: invalid_request"), false},
 		{"success masquerade", fmt.Errorf("some other failure"), false},
 	}
@@ -105,9 +106,10 @@ func (f *fakeCar) relay() *Relay {
 // fastWake shrinks the poll timing for tests and restores it on cleanup.
 func fastWake(t *testing.T) {
 	t.Helper()
-	pi, to, buf := wakePollInterval, wakeTimeout, wakeReadyBuffer
-	wakePollInterval, wakeTimeout, wakeReadyBuffer = 20*time.Millisecond, 2*time.Second, 10*time.Millisecond
-	t.Cleanup(func() { wakePollInterval, wakeTimeout, wakeReadyBuffer = pi, to, buf })
+	si, pi, ri, to := wakeStoreInterval, wakePollInterval, wakeRetryInterval, wakeTimeout
+	wakeStoreInterval, wakePollInterval, wakeRetryInterval, wakeTimeout =
+		5*time.Millisecond, 20*time.Millisecond, 10*time.Millisecond, 2*time.Second
+	t.Cleanup(func() { wakeStoreInterval, wakePollInterval, wakeRetryInterval, wakeTimeout = si, pi, ri, to })
 }
 
 func TestCommandWakesSleepingCarThenRetries(t *testing.T) {

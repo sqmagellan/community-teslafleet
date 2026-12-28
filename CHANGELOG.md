@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Command results.** A car can refuse a command even when the request returns HTTP 200. The gateway now reports the reason and lets you try again immediately. A reply that confirms the requested setting is already in effect still counts as success.
+- **Sleeping cars.** When telemetry shows no connection, the gateway checks with Tesla before waking the car. After a wake, fresh telemetry can confirm the car is online. The gateway retries while the proxy explicitly says the car is still offline or asleep.
+- **Home Assistant updates.** The gateway groups readings that arrive within 250 ms and publishes state at most once a second per car. The periodic refresh still runs. Waiting for a GPS acknowledgment no longer holds up another car's state.
+
 - **Controls follow the car.** The seat heater selects, climate keeper, steering wheel heater, cabin overheat protection, guest mode and charging amps showed the last value set in Home Assistant, so a change made in the car never appeared. They now read the values the car streams, and show unknown until it has sent one. After a command, the controls update when the car reports the new value. The balanced profile sets intervals of 15 seconds for charging amps, 60 seconds for climate controls and 5 minutes for guest mode. Preconditioning (max) still shows the last command.
 - **Front seat coolers.** Two new selects, seat cooler front left and front right, set off, low, medium or high and show the level the car reports. Each appears once that seat reports a valid cooling level, including off.
 

@@ -30,7 +30,7 @@ type Limits struct {
 // window commands and 32 wakes to one car in four hours, and every one went
 // out.
 type Dispatcher struct {
-	handle func(vin, key, payload string) Result
+	handle func(vin, key, payload string, queued time.Duration) Result
 	limits Limits
 	log    *slog.Logger
 	now    func() time.Time
@@ -41,6 +41,7 @@ type Dispatcher struct {
 
 type job struct {
 	key, payload string
+	at           time.Time // when this payload was submitted
 	done         func(Result)
 }
 
@@ -62,8 +63,20 @@ type sentAt struct {
 // they were meant.
 const maxPending = 32
 
-// NewDispatcher wraps handle, which is normally (*Relay).Handle.
+// NewDispatcher wraps any command handler.
 func NewDispatcher(handle func(vin, key, payload string) Result, lim Limits, log *slog.Logger) *Dispatcher {
+	return newDispatcher(func(vin, key, payload string, _ time.Duration) Result {
+		return handle(vin, key, payload)
+	}, lim, log)
+}
+
+// NewRelayDispatcher runs commands through r and tells it how long each one
+// waited behind the car's other commands.
+func NewRelayDispatcher(r *Relay, lim Limits, log *slog.Logger) *Dispatcher {
+	return newDispatcher(r.HandleQueued, lim, log)
+}
+
+func newDispatcher(handle func(vin, key, payload string, queued time.Duration) Result, lim Limits, log *slog.Logger) *Dispatcher {
 	return &Dispatcher{handle: handle, limits: lim, log: log, now: time.Now, cars: map[string]*carQueue{}}
 }
 
@@ -83,7 +96,7 @@ func (d *Dispatcher) Submit(vin, key, payload string, done func(Result)) {
 		for _, j := range q.pending {
 			if j.key == key {
 				replaced = &job{key: j.key, payload: j.payload, done: j.done}
-				j.payload, j.done = payload, done
+				j.payload, j.done, j.at = payload, done, d.now()
 				break
 			}
 		}
@@ -98,7 +111,7 @@ func (d *Dispatcher) Submit(vin, key, payload string, done func(Result)) {
 		return
 	}
 	if replaced == nil {
-		q.pending = append(q.pending, &job{key: key, payload: payload, done: done})
+		q.pending = append(q.pending, &job{key: key, payload: payload, at: d.now(), done: done})
 	}
 	start := !q.running
 	q.running = true
@@ -138,10 +151,13 @@ func (d *Dispatcher) run(vin string, q *carQueue) {
 		if refused {
 			d.log.Warn("command refused by limit", "vin", vin, "key", j.key, "reason", res.Reason)
 		} else {
-			res = d.handle(vin, j.key, j.payload)
+			res = d.handle(vin, j.key, j.payload, d.now().Sub(j.at))
 			d.mu.Lock()
 			switch res.Outcome {
 			case OutcomeSent:
+				// Only a command the car took starts the duplicate window. One
+				// that failed or that the car refused changed nothing, so asking
+				// again right away is a retry, not a repeat.
 				q.lastOK[j.key] = sentAt{payload: normPayload(j.payload), at: d.now()}
 			case OutcomeRejected:
 				// Invalid/unknown payloads were never sent to Tesla; refund the
