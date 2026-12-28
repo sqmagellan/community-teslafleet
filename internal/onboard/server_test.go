@@ -106,34 +106,44 @@ func TestServer_BasicAuth(t *testing.T) {
 	}
 }
 
-func TestSaveDomainRejectsPortAndSaveEnrollmentIsAtomic(t *testing.T) {
-	s, dir := newTestServer(t)
-	h := s.Handler()
-
-	// Port in domain must be rejected cleanly with updated message (no host:port).
+func TestSaveDomainRejectsPort(t *testing.T) {
+	s, _ := newTestServer(t)
 	rr := httptest.NewRecorder()
 	req := loopbackReq(http.MethodPost, "/domain", strings.NewReader("domain=example.com:8443"))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	h.ServeHTTP(rr, req)
+	s.Handler().ServeHTTP(rr, req)
 	if !strings.Contains(rr.Body.String(), "no https://, port, or path") {
-		t.Fatalf("expected updated domain validation message, got: %s", rr.Body.String())
+		t.Fatalf("expected domain validation message, got: %s", rr.Body.String())
 	}
+}
 
-	// Failing to write EnrollFile (pointing it at an existing directory) must NOT
-	// commit profile/port into state.json.
-	badEnroll := filepath.Join(dir, "enroll-dir")
-	if err := os.MkdirAll(badEnroll, 0o755); err != nil {
+func TestFailedEnrollmentWriteLeavesSettingsIntact(t *testing.T) {
+	s, dir := newTestServer(t)
+	// A file cannot replace this directory.
+	s.opts.EnrollFile = filepath.Join(dir, "enroll-dir")
+	if err := os.Mkdir(s.opts.EnrollFile, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	s.opts.EnrollFile = badEnroll
-	rr = httptest.NewRecorder()
-	req = loopbackReq(http.MethodPost, "/enroll-config", strings.NewReader("profile=live&port=8443"))
+	rr := httptest.NewRecorder()
+	req := loopbackReq(http.MethodPost, "/enrollment", strings.NewReader("profile=live&port=8443&hostname=telemetry.example.com"))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	h.ServeHTTP(rr, req)
-	s.store.mu.Lock()
-	prof := s.store.st.Profile
-	s.store.mu.Unlock()
-	if prof != "" {
-		t.Errorf("state.Profile mutated to %q despite EnrollFile write failure", prof)
+	s.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "Could not write "+s.opts.EnrollFile) {
+		t.Fatalf("expected enrollment write error, got HTTP %d: %s", rr.Code, rr.Body.String())
 	}
+	check := func(where string, server *Server) {
+		t.Helper()
+		server.store.mu.Lock()
+		defer server.store.mu.Unlock()
+		st := server.store.st
+		if st.Profile != "" || st.Port != 0 || st.Hostname != "" {
+			t.Errorf("%s after failed write: profile=%q port=%d hostname=%q", where, st.Profile, st.Port, st.Hostname)
+		}
+	}
+	check("in memory", s)
+	reloaded, err := NewServer(Options{DataDir: dir}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("after restart", reloaded)
 }

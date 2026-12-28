@@ -195,25 +195,22 @@ func TestTokenManager_ShutdownWaitsForInflightPersist(t *testing.T) {
 	}()
 	<-started
 
-	shutDone := make(chan error, 1)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		shutDone <- tm.Shutdown(ctx)
-	}()
-
-	select {
-	case err := <-shutDone:
-		t.Fatalf("Shutdown returned early while refresh in flight: %v", err)
-	case <-time.After(30 * time.Millisecond):
+	// A canceled wait still closes admission. The in-flight refresh is
+	// blocked on release, so Shutdown cannot finish draining yet.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := tm.Shutdown(ctx); err != context.Canceled {
+		close(release)
+		t.Fatalf("Shutdown with blocked refresh = %v, want context.Canceled", err)
 	}
-
 	if _, err := tm.Token(); err == nil || !strings.Contains(err.Error(), "shutting down") {
 		t.Errorf("new Token() during Shutdown = %v, want shutting down error", err)
 	}
 
 	close(release)
-	if err := <-shutDone; err != nil {
+	drain, stop := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stop()
+	if err := tm.Shutdown(drain); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
 	if err := <-tokErr; err != nil {
