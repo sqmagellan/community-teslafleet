@@ -50,14 +50,20 @@ func FailClosedTLS() *tls.Config {
 	return &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: x509.NewCertPool()}
 }
 
+const proxyClientTimeout = 35 * time.Second
+
 // NewProxyClient is the HTTP client for the vehicle-command proxy. It only
 // speaks HTTPS, since TLS settings protect nothing on an http:// URL, and it
 // follows no redirect, which could carry the token to another endpoint.
+//
+// The timeout is longer than the proxy's own (TESLA_HTTP_PROXY_TIMEOUT=30s).
+// With both at 30 s the client could hang up first and report a bare timeout
+// in place of the proxy's explanation.
 func NewProxyClient(tc *tls.Config) *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.TLSClientConfig = tc
 	return &http.Client{
-		Timeout:   30 * time.Second,
+		Timeout:   proxyClientTimeout,
 		Transport: httpsOnly{tr},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return errors.New("the command proxy answered with a redirect; not following it")

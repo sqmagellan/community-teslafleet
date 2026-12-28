@@ -31,12 +31,22 @@ import (
 )
 
 // Wake-then-command timing. Variables (not consts) so tests can shrink them.
-// Defaults follow Tesla's guidance: a woken car takes 10-60s to connect, so
-// poll every few seconds until online with a ~40s ceiling, then let it settle.
+//
+// A woken car takes 10-60 s to connect. Its telemetry connection is the first
+// sign of life and costs nothing to watch, so the store is checked often and
+// the Fleet API is only the backup: fleet-telemetry can miss a connect event
+// (teslamotors/fleet-telemetry#244). There is no settling pause after either
+// one. A car that is online but not yet taking commands answers "offline or
+// asleep", and the command is tried again every wakeRetryInterval until
+// wakeTimeout, which covers the whole wake-and-retry sequence.
 var (
-	wakePollInterval = 3 * time.Second
-	wakeTimeout      = 40 * time.Second
-	wakeReadyBuffer  = 2 * time.Second
+	wakeStoreInterval = 250 * time.Millisecond
+	wakePollInterval  = 3 * time.Second
+	wakeRetryInterval = time.Second
+	wakeTimeout       = 40 * time.Second
+	// precheckTimeout bounds the "is it awake?" question asked before a
+	// command. Past it, sending the command is the faster way to find out.
+	precheckTimeout = 3 * time.Second
 )
 
 // Entity is a command entity exposed in Home Assistant.
@@ -252,10 +262,13 @@ func NewRelay(cfg config.Commands, knownVINs []string, st locator, log *slog.Log
 //
 // What each outcome claims:
 //
-//	OutcomeSent     the proxy accepted the command. Not proof of effect: the gateway
-//	                sees the API's answer, never the car.
-//	OutcomeRejected nothing was sent.
-//	OutcomeFailed   a send was attempted and returned an error.
+//	OutcomeSent     the command was accepted. For a signed command the proxy passes on
+//	                the car's own answer, so this means the car said yes, or said it
+//	                was already in the requested state (see alreadyThere). It is not
+//	                proof of effect: the car answers before a window has moved.
+//	OutcomeRejected the gateway sent nothing.
+//	OutcomeFailed   a send was attempted and returned an error, the car could not be
+//	                woken, or the car answered result:false ("car refused: ...").
 type Result struct {
 	Key     string `json:"key"`
 	Payload string `json:"payload"`
@@ -276,7 +289,15 @@ const (
 // in the switch below sends nothing, so each one reports the honest default without
 // being changed individually, and a path that forgets to classify itself cannot claim
 // to have sent anything.
-func (r *Relay) Handle(vin, key, payload string) (res Result) {
+func (r *Relay) Handle(vin, key, payload string) Result {
+	return r.HandleQueued(vin, key, payload, 0)
+}
+
+// HandleQueued is Handle for a command that already waited in a queue. The
+// wait is reported in the outcome log line with the other phase timings.
+func (r *Relay) HandleQueued(vin, key, payload string, queued time.Duration) (res Result) {
+	tr := newTrace(queued)
+	send := func(name string, body map[string]any) error { return r.sendCommand(tr, vin, name, body) }
 	res = Result{Key: key, Payload: payload, Outcome: OutcomeRejected,
 		Reason: "rejected before dispatch"}
 	// An empty knownVINs set means zero-config auto-discovery: accept any VIN. A
@@ -311,11 +332,11 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 	switch key {
 	// --- buttons ---
 	case "flash_lights":
-		err = r.command(vin, "flash_lights", nil)
+		err = send("flash_lights", nil)
 	case "honk":
-		err = r.command(vin, "honk_horn", nil)
+		err = send("honk_horn", nil)
 	case "wake":
-		err = r.wake(vin)
+		err = r.wake(tr, vin)
 		if errors.Is(err, errWakeBudget) {
 			res.Reason = err.Error()
 			return res
@@ -339,7 +360,7 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 			res.Reason = "the frunk is already open"
 			return res
 		}
-		err = r.command(vin, "actuate_trunk", map[string]any{"which_trunk": "front"})
+		err = send("actuate_trunk", map[string]any{"which_trunk": "front"})
 	case "trunk":
 		open, ok := coverOpen(payload)
 		if !ok {
@@ -355,7 +376,7 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 			res.Reason = "the trunk is already " + map[bool]string{true: "open", false: "closed"}[open]
 			return res
 		}
-		err = r.command(vin, "actuate_trunk", map[string]any{"which_trunk": "rear"})
+		err = send("actuate_trunk", map[string]any{"which_trunk": "rear"})
 	case "charge_port":
 		open, ok := coverOpen(payload)
 		if !ok {
@@ -363,9 +384,9 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 			return
 		}
 		if open {
-			err = r.command(vin, "charge_port_door_open", nil)
+			err = send("charge_port_door_open", nil)
 		} else {
-			err = r.command(vin, "charge_port_door_close", nil)
+			err = send("charge_port_door_close", nil)
 		}
 	case "windows":
 		open, ok := coverOpen(payload)
@@ -374,7 +395,7 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 			return
 		}
 		if open {
-			err = r.command(vin, "window_control", map[string]any{"command": "vent", "lat": 0, "lon": 0})
+			err = send("window_control", map[string]any{"command": "vent", "lat": 0, "lon": 0})
 		} else {
 			lat, lon, ok := r.latlon(vin)
 			if !ok {
@@ -384,19 +405,19 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 				res.Reason = "close windows needs GPS but none known"
 				return res
 			}
-			err = r.command(vin, "window_control", map[string]any{"command": "close", "lat": lat, "lon": lon})
+			err = send("window_control", map[string]any{"command": "close", "lat": lat, "lon": lon})
 		}
 	case "charge_max_range":
-		err = r.command(vin, "charge_max_range", nil)
+		err = send("charge_max_range", nil)
 	case "charge_standard":
-		err = r.command(vin, "charge_standard", nil)
+		err = send("charge_standard", nil)
 	case "remote_start":
 		// Enables keyless driving: only the button's own PRESS payload counts.
 		if !strings.EqualFold(strings.TrimSpace(payload), "PRESS") {
 			bad("PRESS")
 			return
 		}
-		err = r.command(vin, "remote_start_drive", nil)
+		err = send("remote_start_drive", nil)
 	case "homelink":
 		lat, lon, ok := r.latlon(vin)
 		if !ok {
@@ -404,17 +425,17 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 			res.Reason = "homelink needs GPS but none known"
 			return res
 		}
-		err = r.command(vin, "trigger_homelink", map[string]any{"lat": lat, "lon": lon})
+		err = send("trigger_homelink", map[string]any{"lat": lat, "lon": lon})
 	case "media_toggle":
-		err = r.command(vin, "media_toggle_playback", nil)
+		err = send("media_toggle_playback", nil)
 	case "media_next":
-		err = r.command(vin, "media_next_track", nil)
+		err = send("media_next_track", nil)
 	case "media_prev":
-		err = r.command(vin, "media_prev_track", nil)
+		err = send("media_prev_track", nil)
 	case "media_vol_up":
-		err = r.command(vin, "media_volume_up", nil)
+		err = send("media_volume_up", nil)
 	case "media_vol_down":
-		err = r.command(vin, "media_volume_down", nil)
+		err = send("media_volume_down", nil)
 
 	// --- switches ---
 	case "charging":
@@ -424,9 +445,9 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 			return
 		}
 		if on {
-			err = r.command(vin, "charge_start", nil)
+			err = send("charge_start", nil)
 		} else {
-			err = r.command(vin, "charge_stop", nil)
+			err = send("charge_stop", nil)
 		}
 	case "sentry":
 		on, ok := onOff(payload)
@@ -434,7 +455,7 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 			bad("ON/OFF")
 			return
 		}
-		err = r.command(vin, "set_sentry_mode", map[string]any{"on": on})
+		err = send("set_sentry_mode", map[string]any{"on": on})
 	case "climate_mode":
 		// Accept the vocabulary publisher.go ADVERTISES. It declares
 		// modes: ["off","heat_cool"] on mode_command_topic, so Home Assistant
@@ -455,9 +476,9 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 		// still accepted, so nothing that already worked regresses.
 		switch strings.ToLower(strings.TrimSpace(payload)) {
 		case "off":
-			err = r.command(vin, "auto_conditioning_stop", nil)
+			err = send("auto_conditioning_stop", nil)
 		case "heat_cool", "on":
-			err = r.command(vin, "auto_conditioning_start", nil)
+			err = send("auto_conditioning_start", nil)
 		default:
 			bad("off/heat_cool")
 			return
@@ -468,7 +489,7 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 			bad("ON/OFF")
 			return
 		}
-		err = r.command(vin, "remote_steering_wheel_heater_request", map[string]any{"on": on})
+		err = send("remote_steering_wheel_heater_request", map[string]any{"on": on})
 	case "cabin_overheat":
 		// set_cabin_overheat_protection always writes the mode as well as on/off, so
 		// ON (fan_only false) switches a car the owner set to "No A/C" back to A/C.
@@ -483,29 +504,29 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 				return
 			}
 		}
-		err = r.command(vin, "set_cabin_overheat_protection", map[string]any{"on": on, "fan_only": fanOnly})
+		err = send("set_cabin_overheat_protection", map[string]any{"on": on, "fan_only": fanOnly})
 	case "preconditioning_max":
 		on, ok := onOff(payload)
 		if !ok {
 			bad("ON/OFF")
 			return
 		}
-		err = r.command(vin, "set_preconditioning_max", map[string]any{"on": on, "manual_override": true})
+		err = send("set_preconditioning_max", map[string]any{"on": on, "manual_override": true})
 	case "guest_mode":
 		on, ok := onOff(payload)
 		if !ok {
 			bad("ON/OFF")
 			return
 		}
-		err = r.command(vin, "guest_mode", map[string]any{"enable": on})
+		err = send("guest_mode", map[string]any{"enable": on})
 
 	// --- lock ---
 	case "lock":
 		switch strings.ToUpper(strings.TrimSpace(payload)) {
 		case "LOCK":
-			err = r.command(vin, "door_lock", nil)
+			err = send("door_lock", nil)
 		case "UNLOCK":
-			err = r.command(vin, "door_unlock", nil)
+			err = send("door_unlock", nil)
 		default:
 			bad("LOCK/UNLOCK")
 			return
@@ -524,7 +545,7 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 			res.Reason = msg
 			return res
 		}
-		err = r.command(vin, "set_charge_limit", map[string]any{"percent": int(pct)})
+		err = send("set_charge_limit", map[string]any{"percent": int(pct)})
 	case "charging_amps":
 		a, e := parseNum(payload)
 		if e != nil {
@@ -537,7 +558,7 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 			res.Reason = msg
 			return res
 		}
-		err = r.command(vin, "set_charging_amps", map[string]any{"charging_amps": int(a)})
+		err = send("set_charging_amps", map[string]any{"charging_amps": int(a)})
 	case "climate_temp":
 		t, e := parseNum(payload)
 		if e != nil {
@@ -550,7 +571,7 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 			res.Reason = msg
 			return res
 		}
-		err = r.command(vin, "set_temps", map[string]any{"driver_temp": t, "passenger_temp": t})
+		err = send("set_temps", map[string]any{"driver_temp": t, "passenger_temp": t})
 
 	// --- selects ---
 	case "climate_keeper":
@@ -559,7 +580,7 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 			bad("off/keep/dog/camp")
 			return
 		}
-		err = r.command(vin, "set_climate_keeper_mode", map[string]any{"climate_keeper_mode": mode})
+		err = send("set_climate_keeper_mode", map[string]any{"climate_keeper_mode": mode})
 
 	// --- software updates ---
 	case "software_update":
@@ -570,13 +591,13 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 			bad("INSTALL")
 			return
 		}
-		err = r.command(vin, "schedule_software_update", map[string]any{"offset_sec": 0})
+		err = send("schedule_software_update", map[string]any{"offset_sec": 0})
 	case "cancel_update":
-		err = r.command(vin, "cancel_software_update", nil)
+		err = send("cancel_software_update", nil)
 
 	// --- navigation (direct Fleet API; not proxy-routed) ---
 	case "navigate":
-		err = r.navigate(vin, payload)
+		err = r.navigate(tr, vin, payload)
 
 	// --- PIN-gated ---
 	case "valet":
@@ -590,7 +611,7 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 			bad("ON/OFF")
 			return
 		}
-		err = r.command(vin, "set_valet_mode", map[string]any{"on": on, "password": r.valetPIN})
+		err = send("set_valet_mode", map[string]any{"on": on, "password": r.valetPIN})
 	case "speed_limit":
 		if r.speedPIN == "" {
 			r.log.Warn("speed_limit command but no speed_limit_pin configured")
@@ -603,9 +624,9 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 			return
 		}
 		if on {
-			err = r.command(vin, "speed_limit_activate", map[string]any{"pin": r.speedPIN})
+			err = send("speed_limit_activate", map[string]any{"pin": r.speedPIN})
 		} else {
-			err = r.command(vin, "speed_limit_deactivate", map[string]any{"pin": r.speedPIN})
+			err = send("speed_limit_deactivate", map[string]any{"pin": r.speedPIN})
 		}
 	case "speed_limit_value":
 		// Discovery hides this entity without a PIN; the topic is still
@@ -626,7 +647,7 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 			res.Reason = msg
 			return res
 		}
-		err = r.command(vin, "speed_limit_set_limit", map[string]any{"limit_mph": v})
+		err = send("speed_limit_set_limit", map[string]any{"limit_mph": v})
 	case "pin_to_drive":
 		if r.drivePIN == "" {
 			r.log.Warn("pin_to_drive command but no pin_to_drive_pin configured")
@@ -638,7 +659,7 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 			bad("ON/OFF")
 			return
 		}
-		err = r.command(vin, "set_pin_to_drive", map[string]any{"on": on, "password": r.drivePIN})
+		err = send("set_pin_to_drive", map[string]any{"on": on, "password": r.drivePIN})
 
 	default:
 		if pos, ok := seatPositions[key]; ok {
@@ -647,7 +668,7 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 				bad("off/low/medium/high")
 				return
 			}
-			err = r.command(vin, "remote_seat_heater_request", map[string]any{"seat_position": pos, "level": lvl})
+			err = send("remote_seat_heater_request", map[string]any{"seat_position": pos, "level": lvl})
 			break
 		}
 		if pos, ok := seatCoolerPositions[key]; ok {
@@ -661,7 +682,7 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 				res.Reason = "no cooling level reported for this seat"
 				return
 			}
-			err = r.command(vin, "remote_seat_cooler_request", map[string]any{"seat_position": pos, "seat_cooler_level": lvl})
+			err = send("remote_seat_cooler_request", map[string]any{"seat_position": pos, "seat_cooler_level": lvl})
 			break
 		}
 		r.log.Warn("unknown command key", "key", key)
@@ -669,11 +690,11 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 		return res
 	}
 	if err != nil {
-		r.log.Error("command failed", "vin", vin, "key", key, "err", err)
+		r.log.Error("command failed", append([]any{"vin", vin, "key", key, "err", err}, tr.attrs()...)...)
 		res.Outcome = OutcomeFailed
 		res.Reason = err.Error()
 	} else {
-		r.log.Info("command sent", "vin", vin, "key", key)
+		r.log.Info("command sent", append([]any{"vin", vin, "key", key}, tr.attrs()...)...)
 		res.Outcome = OutcomeSent
 		res.Reason = ""
 	}
@@ -827,7 +848,7 @@ func (r *Relay) TelemetryConfigContext(ctx context.Context, vin string) (map[str
 	return out, nil
 }
 
-func (r *Relay) getVehicle(vin string) (vehicleSummary, error) {
+func (r *Relay) getVehicleContext(ctx context.Context, vin string) (vehicleSummary, error) {
 	var vs vehicleSummary
 	if r.fleetAPI == "" {
 		return vs, fmt.Errorf("fleet_api_url not set")
@@ -839,7 +860,7 @@ func (r *Relay) getVehicle(vin string) (vehicleSummary, error) {
 	if err != nil {
 		return vs, fmt.Errorf("token: %w", err)
 	}
-	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/api/1/vehicles/%s", r.fleetAPI, vin), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/api/1/vehicles/%s", r.fleetAPI, vin), nil)
 	if err != nil {
 		return vs, err
 	}
@@ -867,7 +888,7 @@ func (r *Relay) getVehicle(vin string) (vehicleSummary, error) {
 // VehicleDisplayName fetches the car's owner-given name from the Fleet API.
 // Does not wake the car. Returns "" if unavailable.
 func (r *Relay) VehicleDisplayName(vin string) (string, error) {
-	vs, err := r.getVehicle(vin)
+	vs, err := r.getVehicleContext(context.Background(), vin)
 	if err != nil {
 		return "", err
 	}
@@ -876,8 +897,8 @@ func (r *Relay) VehicleDisplayName(vin string) (string, error) {
 
 // vehicleState returns the vehicle's top-level connectivity state
 // ("online"/"asleep"/"offline") from the Fleet API. Does not wake the car.
-func (r *Relay) vehicleState(vin string) (string, error) {
-	vs, err := r.getVehicle(vin)
+func (r *Relay) vehicleState(ctx context.Context, vin string) (string, error) {
+	vs, err := r.getVehicleContext(ctx, vin)
 	if err != nil {
 		return "", err
 	}
@@ -943,7 +964,7 @@ func urlSafeVIN(vin string) bool {
 // navigate sends a destination (address or "lat,lon") to the car. navigation_request
 // is NOT end-to-end-signed, so it cannot go through the vehicle-command proxy — it is
 // POSTed directly to the regional Fleet API with the OAuth token.
-func (r *Relay) navigate(vin, destination string) error {
+func (r *Relay) navigate(tr *cmdTrace, vin, destination string) error {
 	destination = strings.TrimSpace(destination)
 	if destination == "" {
 		return fmt.Errorf("empty destination")
@@ -951,7 +972,7 @@ func (r *Relay) navigate(vin, destination string) error {
 	if r.fleetAPI == "" {
 		return fmt.Errorf("commands.fleet_api_url not set — navigation unavailable")
 	}
-	tok, err := r.tm.token()
+	tok, err := r.tracedToken(tr)
 	if err != nil {
 		return fmt.Errorf("token: %w", err)
 	}
@@ -969,6 +990,9 @@ func (r *Relay) navigate(vin, destination string) error {
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Content-Type", "application/json")
+	tr.attempts++
+	start := time.Now()
+	defer func() { tr.firstSend = time.Since(start) }()
 	resp, err := r.apiClient.Do(req)
 	if err != nil {
 		return err
@@ -978,36 +1002,121 @@ func (r *Relay) navigate(vin, destination string) error {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(rb)))
 	}
+	if no := refusal(rb); no != nil {
+		return no
+	}
 	return nil
 }
 
-// command sends a signed command through the proxy. If the car is asleep (the
-// proxy returns "vehicle unavailable: vehicle is offline or asleep"), it wakes
-// the car and retries exactly once, so a command sent to a sleeping car still
-// lands. Retrying after an explicit asleep error is safe even for momentary
-// commands (honk/flash): the command provably did not execute, so it cannot
-// double-fire. Errors unrelated to sleep are returned as-is without retry.
+// command is sendCommand without an outcome log line to time.
 func (r *Relay) command(vin, name string, body map[string]any) error {
+	return r.sendCommand(newTrace(0), vin, name, body)
+}
+
+// sendCommand sends a signed command through the proxy. If the car is asleep
+// (the proxy returns "vehicle unavailable: vehicle is offline or asleep"), it
+// wakes the car and sends the command again until the car takes it or
+// wakeTimeout has passed since the wake, so a command to a sleeping car still
+// lands. Repeating after an explicit asleep error is safe even for momentary
+// commands (honk/flash): the proxy returns it when the car could not be
+// reached, so the command provably did not execute and cannot double-fire. Any
+// other error, a refusal included, is returned as-is without another attempt.
+//
+// When telemetry already says the car is not online, the Fleet API is asked
+// first, and a car it confirms asleep is woken straight away. The first
+// attempt would only have spent 2-4 s finding that out.
+func (r *Relay) sendCommand(tr *cmdTrace, vin, name string, body map[string]any) error {
 	urlStr := fmt.Sprintf("%s/api/1/vehicles/%s/command/%s", r.proxy, vin, name)
-	err := r.post(urlStr, body)
-	if !isAsleepErr(err) {
+	send := func() error {
+		tr.attempts++
+		start, tokenBefore := time.Now(), tr.token
+		err := r.postTraced(tr, urlStr, body)
+		if tr.attempts == 1 {
+			tr.firstSend = time.Since(start) - (tr.token - tokenBefore)
+		}
+		var no *refusedError
+		if errors.As(err, &no) && no.harmless(name) {
+			r.log.Info("car is already in the requested state", "vin", vin, "cmd", name, "reason", no.reason)
+			return nil
+		}
 		return err
 	}
-	r.log.Info("command hit a sleeping car — waking, then retrying", "vin", vin, "cmd", name)
-	if wErr := r.ensureAwake(vin); wErr != nil {
+
+	var err error
+	if state, asleep := r.confirmedAsleep(tr, vin); asleep {
+		err = fmt.Errorf("vehicle is offline or asleep (Fleet API state %q)", state)
+		r.log.Info("car is offline, waking before the first attempt", "vin", vin, "cmd", name, "state", state)
+	} else {
+		if err = send(); !isAsleepErr(err) {
+			return err
+		}
+		r.log.Info("command hit a sleeping car, waking before retry", "vin", vin, "cmd", name)
+	}
+
+	wakeStart := time.Now()
+	wErr := r.ensureAwake(vin)
+	tr.wake = time.Since(wakeStart)
+	if wErr != nil {
 		return fmt.Errorf("%s: car asleep and wake failed: %w (original: %v)", name, wErr, err)
 	}
-	return r.post(urlStr, body)
+
+	deadline := wakeStart.Add(wakeTimeout)
+	for {
+		isRetry, start := tr.attempts > 0, time.Now()
+		err = send()
+		asleep := isAsleepErr(err)
+		again := asleep && time.Now().Add(wakeRetryInterval).Before(deadline)
+		if again {
+			time.Sleep(wakeRetryInterval)
+		}
+		if isRetry {
+			tr.retry += time.Since(start)
+		}
+		switch {
+		case again:
+		case asleep:
+			return fmt.Errorf("%s: car woke but still took no command within %s (%d attempts): %w",
+				name, wakeTimeout, tr.attempts, err)
+		default:
+			return err
+		}
+	}
+}
+
+// confirmedAsleep reports whether the car is known not to be online: telemetry
+// does not say it is connected, and the Fleet API agrees. Everything short of
+// that (no telemetry for this car, no Fleet API URL, an error, no answer in
+// time) is false, and the command goes out normally.
+func (r *Relay) confirmedAsleep(tr *cmdTrace, vin string) (state string, asleep bool) {
+	if r.store == nil || r.fleetAPI == "" {
+		return "", false
+	}
+	snap, ok := r.store.Snapshot(vin)
+	if !ok || snap.Connectivity == "online" {
+		return "", false
+	}
+	start := time.Now()
+	defer func() { tr.precheck = time.Since(start) }()
+	ctx, cancel := context.WithTimeout(context.Background(), precheckTimeout)
+	defer cancel()
+	state, err := r.vehicleState(ctx, vin)
+	if err != nil {
+		r.log.Warn("could not check whether the car is awake; sending the command anyway", "vin", vin, "err", err)
+		return "", false
+	}
+	return state, state == "asleep" || state == "offline"
 }
 
 // errWakeBudget means a wake was refused locally and nothing was sent.
 var errWakeBudget = errors.New("wake budget used up")
 
-func (r *Relay) wake(vin string) error {
+func (r *Relay) wake(tr *cmdTrace, vin string) error {
 	if !r.takeWake(vin) {
 		return fmt.Errorf("%w: %d wakes in the last hour", errWakeBudget, r.maxWakes)
 	}
-	return r.post(fmt.Sprintf("%s/api/1/vehicles/%s/wake_up", r.proxy, vin), nil)
+	start := time.Now()
+	defer func() { tr.wake = time.Since(start) }()
+	return r.postTraced(tr, fmt.Sprintf("%s/api/1/vehicles/%s/wake_up", r.proxy, vin), nil)
 }
 
 // takeWake spends one wake from the car's hourly budget.
@@ -1031,19 +1140,21 @@ func (r *Relay) takeWake(vin string) bool {
 // isAsleepErr reports whether a command error is Tesla's "car is asleep/offline"
 // condition. The vehicle-command proxy returns HTTP 500 wrapping
 // "vehicle unavailable: vehicle is offline or asleep"; the status code alone is
-// not distinctive, so the message text is matched.
+// not distinctive, so the message text is matched. A refusal came from a car
+// that is awake, whatever words it used.
 func isAsleepErr(err error) bool {
-	if err == nil {
+	var no *refusedError
+	if err == nil || errors.As(err, &no) {
 		return false
 	}
 	s := strings.ToLower(err.Error())
-	return strings.Contains(s, "offline or asleep") || strings.Contains(s, "vehicle unavailable")
+	return strings.Contains(s, "vehicle is offline or asleep")
 }
 
-// ensureAwake wakes the vehicle and blocks until the Fleet API reports it online
-// (or a timeout). Concurrent callers for the same VIN share one wake via
-// singleflight, so a burst of commands against a sleeping car triggers a single
-// wake_up. Returns nil once the car is online.
+// ensureAwake wakes the vehicle and blocks until it is online (or a timeout).
+// Concurrent callers for the same VIN share one wake via singleflight, so a
+// burst of commands against a sleeping car triggers a single wake_up. Returns
+// nil once the car is online.
 func (r *Relay) ensureAwake(vin string) error {
 	_, err, _ := r.wakeGroup.Do(vin, func() (any, error) {
 		return nil, r.wakeAndWait(vin)
@@ -1051,35 +1162,87 @@ func (r *Relay) ensureAwake(vin string) error {
 	return err
 }
 
-// wakeAndWait sends wake_up and polls the vehicle's state until it is online.
+// wakeAndWait sends wake_up and waits for the car to come online, whichever
+// shows it first: its telemetry connection (checked every wakeStoreInterval)
+// or the Fleet API (asked every wakePollInterval). The API is polled on its own
+// goroutine so a slow answer cannot hide a connection that is already up.
 func (r *Relay) wakeAndWait(vin string) error {
-	if err := r.wake(vin); err != nil {
+	start := time.Now()
+	if err := r.wake(newTrace(0), vin); err != nil {
 		return fmt.Errorf("wake_up: %w", err)
 	}
-	// Without a Fleet API URL we cannot poll state — fall back to a fixed wait
-	// and let the caller's retry find out whether the car actually woke.
+	wait := time.Until(start.Add(wakeTimeout))
 	if r.fleetAPI == "" {
-		time.Sleep(wakeTimeout / 2)
-		return nil
+		// Nothing to poll. Give the telemetry connection half the budget, then
+		// let the caller's attempts find out whether the car actually woke.
+		wait = time.Until(start.Add(wakeTimeout / 2))
 	}
-	deadline := time.Now().Add(wakeTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+
+	states := make(chan string)
+	if r.fleetAPI != "" {
+		go r.pollState(ctx, vin, wakePollInterval, states)
+	}
+	tick := time.NewTicker(wakeStoreInterval)
+	defer tick.Stop()
 	var lastState string
 	for {
-		time.Sleep(wakePollInterval)
-		state, err := r.vehicleState(vin)
-		if err != nil {
-			r.log.Warn("wake poll: state check failed", "vin", vin, "err", err)
-		} else {
-			lastState = state
-			if state == "online" {
-				time.Sleep(wakeReadyBuffer) // let the car settle before commanding
+		select {
+		case lastState = <-states:
+			if lastState == "online" {
+				r.log.Info("car is awake", "vin", vin, "via", "fleet_api", "after_ms", time.Since(start).Milliseconds())
 				return nil
 			}
-		}
-		if time.Now().After(deadline) {
+		case <-tick.C:
+			if r.connectedSince(vin, start) {
+				r.log.Info("car is awake", "vin", vin, "via", "telemetry", "after_ms", time.Since(start).Milliseconds())
+				return nil
+			}
+		case <-ctx.Done():
+			if r.fleetAPI == "" {
+				return nil
+			}
 			return fmt.Errorf("car did not come online within %s (last state %q)", wakeTimeout, lastState)
 		}
 	}
+}
+
+// pollState asks the Fleet API for the car's state at every interval and passes
+// each answer on, until ctx ends.
+func (r *Relay) pollState(ctx context.Context, vin string, interval time.Duration, states chan<- string) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		state, err := r.vehicleState(ctx, vin)
+		if err != nil {
+			if ctx.Err() == nil {
+				r.log.Warn("wake poll: state check failed", "vin", vin, "err", err)
+			}
+			continue
+		}
+		select {
+		case states <- state:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// connectedSince reports whether the car opened a telemetry connection after t.
+// The time matters: an "online" from before the wake is the state that just
+// turned out to be wrong.
+func (r *Relay) connectedSince(vin string, t time.Time) bool {
+	if r.store == nil {
+		return false
+	}
+	snap, ok := r.store.Snapshot(vin)
+	return ok && snap.Connectivity == "online" && snap.ConnAt.After(t)
 }
 
 // EnrollResult captures Tesla's response to fleet_telemetry_config.
@@ -1181,8 +1344,17 @@ func enrollBody(payload []byte, vins []string) ([]byte, error) {
 	return b, err
 }
 
-func (r *Relay) post(urlStr string, body map[string]any) error {
-	tok, err := r.tm.token()
+// tracedToken gets an access token and adds the wait to tr.
+func (r *Relay) tracedToken(tr *cmdTrace) (string, error) {
+	start := time.Now()
+	defer func() { tr.token += time.Since(start) }()
+	return r.tm.token()
+}
+
+// postTraced sends one request to the command proxy. A 2xx answer in which the
+// car says result:false is a *refusedError.
+func (r *Relay) postTraced(tr *cmdTrace, urlStr string, body map[string]any) error {
+	tok, err := r.tracedToken(tr)
 	if err != nil {
 		return fmt.Errorf("token: %w", err)
 	}
@@ -1215,7 +1387,7 @@ func (r *Relay) post(urlStr string, body map[string]any) error {
 		// for up to 8 hours.
 		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
 			r.tm.invalidateAccess(tok)
-			if refreshed, terr := r.tm.token(); terr == nil {
+			if refreshed, terr := r.tracedToken(tr); terr == nil {
 				tok = refreshed
 				continue
 			}
@@ -1231,6 +1403,9 @@ func (r *Relay) post(urlStr string, body map[string]any) error {
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(rb)))
+		}
+		if no := refusal(rb); no != nil {
+			return no
 		}
 		return nil
 	}

@@ -136,7 +136,7 @@ func TestRateLimitedCommandIsRetriedOnce(t *testing.T) {
 			defer srv.Close()
 			r, _ := relayTo(t)
 			r.proxy = srv.URL
-			err := r.wake("VIN1")
+			err := r.wake(newTrace(0), "VIN1")
 			if (err != nil) != c.wantErr {
 				t.Errorf("err = %v, wantErr %v", err, c.wantErr)
 			}

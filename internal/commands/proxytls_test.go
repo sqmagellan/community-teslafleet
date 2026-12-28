@@ -152,3 +152,11 @@ func TestProxyClient_RefusesPlaintextAndRedirects(t *testing.T) {
 		t.Fatalf("redirect followed: %+v sent=%q", res, sent())
 	}
 }
+
+// The proxy gives up on a car after 30 s (TESLA_HTTP_PROXY_TIMEOUT) and says
+// why. The gateway has to be there to hear it.
+func TestProxyClientOutlastsTheProxy(t *testing.T) {
+	if got := NewProxyClient(FailClosedTLS()).Timeout; got <= 30*time.Second {
+		t.Errorf("client timeout = %s, want more than the proxy's 30s", got)
+	}
+}

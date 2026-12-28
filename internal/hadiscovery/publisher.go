@@ -91,7 +91,7 @@ func NewPublisher(cfg *config.Config, st *store.Store, relay *commands.Relay, lo
 	}
 	var dispatch *commands.Dispatcher
 	if relay != nil {
-		dispatch = commands.NewDispatcher(relay.Handle, commands.Limits{
+		dispatch = commands.NewRelayDispatcher(relay, commands.Limits{
 			PerKeyPerHour:   cfg.Commands.MaxCommandsPerHour,
 			DuplicateWindow: time.Duration(cfg.Commands.DuplicateWindowSeconds) * time.Second,
 		}, log)
