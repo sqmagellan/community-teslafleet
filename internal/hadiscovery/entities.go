@@ -658,28 +658,6 @@ func roundP(v float64, p int) float64 {
 	return math.Round(v*m) / m
 }
 
-// modelFromVIN decodes the model from the 4th VIN character (Tesla convention).
-func modelFromVIN(vin string) string {
-	if len(vin) < 4 {
-		return "Tesla"
-	}
-	switch vin[3] {
-	case 'S':
-		return "Model S"
-	case '3':
-		return "Model 3"
-	case 'X':
-		return "Model X"
-	case 'Y':
-		return "Model Y"
-	case 'C':
-		return "Cybertruck"
-	case 'R':
-		return "Roadster"
-	}
-	return "Tesla"
-}
-
 func asStr(v any) string {
 	if s, ok := v.(string); ok {
 		return s

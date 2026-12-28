@@ -8,6 +8,8 @@
 - A delayed speed reading from before a shift to park can no longer restart a drive when the car supplied reliable timestamps for both readings. Fields from one telemetry message enter the store together.
 - The gateway tracks overlapping vehicle connections during network changes. It caches vehicle names across restarts, flushes state on shutdown and closes TeslaMate streams before exiting.
 - Telemetry logs now hide origin and destination coordinates, including when the gateway drops an older reading.
+- Home Assistant discovery sends configurations in batches. The gateway skips rebuilding unchanged state until the next refresh. The MQTT client is now Paho 1.5.2.
+- The local Fleet API uses Go's HTTP router. Compose and the Home Assistant add-on allow 30 seconds for shutdown. The setup wizard now asks for a hostname without a port.
 
 ## 0.3.3: Home Assistant controls follow the car (2026-12-28)
 

@@ -26,22 +26,6 @@ func SpeedToMph(v float64, input string) float64 {
 
 const miToKm = 1.609344
 
-// SpeedToKmh converts a speed (in the configured input unit) to km/h (for HA display).
-func SpeedToKmh(v float64, input string) float64 {
-	if strings.EqualFold(input, "mph") {
-		return v * miToKm
-	}
-	return v
-}
-
-// RangeToKm converts a distance/range (in the configured input unit) to km (for HA display).
-func RangeToKm(v float64, input string) float64 {
-	if strings.EqualFold(input, "mi") {
-		return v * miToKm
-	}
-	return v
-}
-
 func round1(v float64) float64 {
 	return math.Round(v*10) / 10
 }

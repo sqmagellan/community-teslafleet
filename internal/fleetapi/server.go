@@ -11,14 +11,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
-	"github.com/go-chi/chi/v5"
-
 	"github.com/LasseLegarth/community-teslafleet/internal/commands"
 	"github.com/LasseLegarth/community-teslafleet/internal/config"
+	"github.com/LasseLegarth/community-teslafleet/internal/registry"
 	"github.com/LasseLegarth/community-teslafleet/internal/store"
 	"github.com/LasseLegarth/community-teslafleet/internal/vehicledata"
 )
@@ -71,28 +69,43 @@ func NewServer(st *store.Store, cfg *config.Config, tmpls map[string]*vehicledat
 	}
 }
 
-func (s *Server) Routes() chi.Router {
-	r := chi.NewRouter()
-	r.Use(logRequests(s.log))
-	r.Get("/api/1/products", s.handleProducts)
-	r.Get("/api/1/vehicles", s.handleProducts)
-	r.Get("/api/1/vehicles/{id}", s.handleVehicle)
-	r.Get("/api/1/vehicles/{id}/vehicle_data", s.handleVehicleData)
-	r.Post("/api/1/vehicles/{id}/wake_up", s.handleWake)
+// Router wraps stdlib http.ServeMux with request logging while allowing
+// additional routes (such as WSS) to be mounted before serving.
+type Router struct {
+	mux *http.ServeMux
+	h   http.Handler
+}
+
+// Handle registers handler for pattern on the underlying ServeMux.
+func (r *Router) Handle(pattern string, handler http.Handler) { r.mux.Handle(pattern, handler) }
+
+// ServeHTTP dispatches through the logged router handler.
+func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) { r.h.ServeHTTP(w, req) }
+
+func (s *Server) Routes() *Router {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/1/products", s.handleProducts)
+	mux.HandleFunc("GET /api/1/vehicles", s.handleProducts)
+	mux.HandleFunc("GET /api/1/vehicles/{id}", s.handleVehicle)
+	mux.HandleFunc("GET /api/1/vehicles/{id}/vehicle_data", s.handleVehicleData)
+	mux.HandleFunc("POST /api/1/vehicles/{id}/wake_up", s.handleWake)
 	// /admin/enroll makes a signed, billable Tesla call and rewrites the vehicle's
 	// telemetry configuration, so it does not belong on the auth-less TeslaMate
 	// router. Same gate and same token as /debug.
-	r.Post("/admin/enroll", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /admin/enroll", func(w http.ResponseWriter, r *http.Request) {
 		if !s.tokenRequired(w, r) {
 			return
 		}
 		s.handleEnroll(w, r)
 	})
-	r.Get("/debug/state", s.handleDebug)
-	r.Get("/debug/upstream/{vin}", s.handleUpstreamVehicleData)
-	r.Get("/debug/telemetry-config/{vin}", s.handleTelemetryConfig)
-	r.Get("/healthz", s.handleHealthz)
-	return r
+	mux.HandleFunc("GET /debug/state", s.handleDebug)
+	mux.HandleFunc("HEAD /debug/upstream/{vin}", func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	})
+	mux.HandleFunc("GET /debug/upstream/{vin}", s.handleUpstreamVehicleData)
+	mux.HandleFunc("GET /debug/telemetry-config/{vin}", s.handleTelemetryConfig)
+	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	return &Router{mux: mux, h: logRequests(s.log)(mux)}
 }
 
 func (s *Server) handleProducts(w http.ResponseWriter, _ *http.Request) {
@@ -104,22 +117,8 @@ func (s *Server) handleProducts(w http.ResponseWriter, _ *http.Request) {
 	s.writeResponse(w, out)
 }
 
-// effectiveVehicles returns the configured vehicles plus an auto-built Vehicle for
-// every VIN seen on the stream that is not in config, so a zero-config gateway also
-// serves TeslaMate the cars it has discovered.
 func (s *Server) effectiveVehicles() []config.Vehicle {
-	out := make([]config.Vehicle, 0, len(s.cfg.Vehicles))
-	inCfg := make(map[string]bool, len(s.cfg.Vehicles))
-	for _, v := range s.cfg.Vehicles {
-		out = append(out, v)
-		inCfg[v.VIN] = true
-	}
-	for _, vin := range s.store.VINs() {
-		if !inCfg[vin] {
-			out = append(out, config.AutoVehicle(vin))
-		}
-	}
-	return out
+	return registry.EffectiveVehicles(s.cfg, s.store)
 }
 
 func (s *Server) handleVehicle(w http.ResponseWriter, r *http.Request) {
@@ -357,7 +356,7 @@ func (s *Server) handleTelemetryConfig(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "command relay is disabled", http.StatusServiceUnavailable)
 		return
 	}
-	vin := chi.URLParam(r, "vin")
+	vin := r.PathValue("vin")
 	known := false
 	for _, v := range s.effectiveVehicles() {
 		if v.VIN == vin {
@@ -389,7 +388,7 @@ func (s *Server) handleUpstreamVehicleData(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "command relay is disabled", http.StatusServiceUnavailable)
 		return
 	}
-	vin := chi.URLParam(r, "vin")
+	vin := r.PathValue("vin")
 	known := false
 	for _, v := range s.effectiveVehicles() {
 		if v.VIN == vin {
@@ -533,17 +532,7 @@ func (s *Server) summary(v config.Vehicle) map[string]any {
 }
 
 func (s *Server) lookup(r *http.Request) (config.Vehicle, bool) {
-	id := chi.URLParam(r, "id")
-	if v, ok := s.byKey[id]; ok { // configured vehicle (VIN, id, or vehicle_id)
-		return v, ok
-	}
-	// Fall back to auto-discovered vehicles keyed by VIN or derived id-string.
-	for _, v := range s.effectiveVehicles() {
-		if id == v.VIN || id == v.IDString() || id == strconv.FormatInt(v.VehicleID, 10) {
-			return v, true
-		}
-	}
-	return config.Vehicle{}, false
+	return registry.Lookup(r.PathValue("id"), s.byKey, s.cfg, s.store)
 }
 
 // writeResponse and writeError are methods rather than free functions purely so

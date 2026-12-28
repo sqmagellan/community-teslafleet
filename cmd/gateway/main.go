@@ -613,6 +613,6 @@ func refreshDisplayNames(ctx context.Context, relay *commands.Relay, path string
 }
 
 func registerStreaming(router interface{ Handle(string, http.Handler) }, handler http.Handler) {
-	router.Handle("/streaming/*", handler)
+	router.Handle("/streaming/", handler)
 	router.Handle("/streaming", handler)
 }

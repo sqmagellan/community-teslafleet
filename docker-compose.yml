@@ -51,6 +51,7 @@ services:
     build: .
     image: community-teslafleet:local
     restart: unless-stopped
+    stop_grace_period: 30s
     depends_on: [fleet-telemetry]
     ports:
       - "4460:4460"                                        # Fleet API + WSS for TeslaMate (LAN-only)

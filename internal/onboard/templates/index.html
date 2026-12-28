@@ -33,7 +33,7 @@ The wizard does what it can and checks it. Some steps happen on Tesla's site or 
   <p class="muted">Create an app at <code>developer.tesla.com</code>, then enter its domain
   and credentials.</p>
   <form method="post" action="{{.Base}}/domain">
-    <label>Public domain, optionally <code>host:port</code></label>
+    <label>Public domain (bare hostname, no <code>https://</code> or port)</label>
     <input name="domain" value="{{.State.Domain}}" placeholder="telemetry.example.com">
     <label>Client ID</label>
     <input name="client_id" value="{{.State.ClientID}}" placeholder="xxxxxxxx-....">

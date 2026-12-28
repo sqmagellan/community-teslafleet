@@ -23,9 +23,11 @@ func (doneToken) Error() error                   { return nil }
 type recordingClient struct {
 	paho.Client
 	published map[string][]byte
+	offline   bool
 }
 
-func (c *recordingClient) IsConnectionOpen() bool { return true }
+func (c *recordingClient) IsConnectionOpen() bool { return !c.offline }
+func (c *recordingClient) IsConnected() bool      { return !c.offline }
 
 func (c *recordingClient) Publish(topic string, _ byte, _ bool, payload any) paho.Token {
 	c.published[topic], _ = payload.([]byte)
@@ -84,4 +86,46 @@ func keys(m map[string][]byte) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+func TestOfflineBrokerSkipsStateAndDiscovery(t *testing.T) {
+	st := store.New("V")
+	st.SetField("V", store.FieldSoc, 75.0)
+	cfg := &config.Config{
+		HA:       config.HA{DiscoveryPrefix: "homeassistant", StateTopicBase: "tgw", IdentifierMode: "name"},
+		Vehicles: []config.Vehicle{{VIN: "V", DisplayName: "Car"}},
+	}
+	p := NewPublisher(cfg, st, nil, testLogger())
+	rc := &recordingClient{published: map[string][]byte{}, offline: true}
+	p.client = rc
+
+	p.publishAll()
+	if len(rc.published) != 0 {
+		t.Fatalf("published while offline: %v", keys(rc.published))
+	}
+}
+
+func TestDiscoverNewFieldsSkipsOverlongUntilShort(t *testing.T) {
+	p := newTestPublisher()
+	p.discovered = map[string]map[string]bool{}
+	p.covered = map[string]bool{}
+	p.log = testLogger()
+	rc := &recordingClient{published: map[string][]byte{}}
+	p.client = rc
+	v := config.Vehicle{VIN: "VINLEN", DisplayName: "Car"}
+
+	long := string(make([]byte, maxHAStateLen+5))
+	p.discoverNewFields(v, store.Snapshot{VIN: v.VIN, Fields: map[string]store.FieldValue{
+		"CustomMsg": {Value: long},
+	}})
+	if len(rc.published) != 0 || p.fieldDiscovered(v.VIN, "CustomMsg") {
+		t.Fatalf("overlong field published or marked discovered: %v", keys(rc.published))
+	}
+
+	p.discoverNewFields(v, store.Snapshot{VIN: v.VIN, Fields: map[string]store.FieldValue{
+		"CustomMsg": {Value: "ok"},
+	}})
+	if _, ok := rc.published["homeassistant/sensor/car/custom_msg/config"]; !ok {
+		t.Fatalf("short value not published after overlong skip: %v", keys(rc.published))
+	}
 }
