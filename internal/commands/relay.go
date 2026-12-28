@@ -62,7 +62,7 @@ type Entity struct {
 
 // levelTmpl maps a 0-3 seat heater or cooler level state key onto seatLevels.
 func levelTmpl(key string) string {
-	return "{{ {0: 'off', 1: 'low', 2: 'medium', 3: 'high'}.get(value_json." + key + " | default(-1) | int(-1)) }}"
+	return "{% set v = value_json." + key + " | default(none) %}{{ none if v is boolean else {0: 'off', 1: 'low', 2: 'medium', 3: 'high'}.get(v | float(-1)) }}"
 }
 
 // enumTmpl maps a normalized enum state key; table holds template literals.
@@ -120,8 +120,8 @@ func Entities(cfg config.Commands) []Entity {
 		{Key: "seat_heater_rear_left", Component: "select", Name: "Seat heater rear left", Options: seatLevels, StateTmpl: levelTmpl("SeatHeaterRearLeft")},
 		{Key: "seat_heater_rear_center", Component: "select", Name: "Seat heater rear center", Options: seatLevels, StateTmpl: levelTmpl("SeatHeaterRearCenter")},
 		{Key: "seat_heater_rear_right", Component: "select", Name: "Seat heater rear right", Options: seatLevels, StateTmpl: levelTmpl("SeatHeaterRearRight")},
-		{Key: "seat_cooler_front_left", Component: "select", Name: "Seat cooler front left", Options: seatLevels, StateTmpl: levelTmpl("ClimateSeatCoolingFrontLeft")},
-		{Key: "seat_cooler_front_right", Component: "select", Name: "Seat cooler front right", Options: seatLevels, StateTmpl: levelTmpl("ClimateSeatCoolingFrontRight")},
+		{Key: "seat_cooler_front_left", Component: "select", Name: "Seat cooler front left", Options: seatLevels, StateTmpl: levelTmpl(coolingLeft)},
+		{Key: "seat_cooler_front_right", Component: "select", Name: "Seat cooler front right", Options: seatLevels, StateTmpl: levelTmpl(coolingRight)},
 		// Software updates.
 		{Key: "software_update", Component: "update", Name: "Software update"},
 		{Key: "cancel_update", Component: "button", Name: "Cancel software update"},
@@ -187,6 +187,9 @@ type Relay struct {
 	proxyHealth *proxyHealth
 	// limits are per-car number bounds read from fetched vehicle_data.
 	limits carLimits
+
+	coolerMu sync.Mutex
+	coolers  map[string]SeatCoolers
 
 	// Wake budget per car per rolling hour. Every wake is billed and costs
 	// range, and a looping caller can otherwise wake a car all night.
@@ -651,6 +654,11 @@ func (r *Relay) Handle(vin, key, payload string) (res Result) {
 			lvl, lok := lookupOption(payload, seatCoolerLevels)
 			if !lok {
 				bad("off/low/medium/high")
+				return
+			}
+			// The MQTT subscription also accepts commands for undiscovered keys.
+			if !r.SeatCoolers(vin).Allows(key) {
+				res.Reason = "no cooling level reported for this seat"
 				return
 			}
 			err = r.command(vin, "remote_seat_cooler_request", map[string]any{"seat_position": pos, "seat_cooler_level": lvl})

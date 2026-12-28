@@ -54,3 +54,54 @@ func TestCommandEntitiesFollowTelemetry(t *testing.T) {
 		t.Errorf("command entity %s missing from catalog", k)
 	}
 }
+
+func TestSeatCoolerDiscoveryPerSeatAndVehicle(t *testing.T) {
+	p := newTestPublisher()
+	p.cfg.Onboard.DataDir = t.TempDir()
+	p.log = testLogger()
+	p.store = store.New("VIN1", "VIN2")
+	p.relay = commands.NewRelayForTest(p.store)
+	rc := &recordingClient{published: map[string][]byte{}}
+	p.client = rc
+	p.resetAnnounced()
+	a := config.Vehicle{VIN: "VIN1", DisplayName: "First"}
+	b := config.Vehicle{VIN: "VIN2", DisplayName: "Second"}
+	check := func(v config.Vehicle, left, right bool) {
+		t.Helper()
+		p.ensureAnnounced(v)
+		for side, want := range map[string]bool{"left": left, "right": right} {
+			topic := "homeassistant/select/" + v.Slug() + "/cmd_seat_cooler_front_" + side + "/config"
+			raw, published := rc.published[topic]
+			if !published {
+				t.Errorf("no retained config or removal for %s", topic)
+			}
+			if got := len(raw) > 0; got != want {
+				t.Errorf("%s discovered=%v, want %v", topic, got, want)
+			}
+		}
+	}
+	check(a, false, false)
+	p.store.SetField(a.VIN, "ClimateSeatCoolingFrontLeft", nil)
+	p.store.SetField(a.VIN, "ClimateSeatCoolingFrontRight", 4.0)
+	check(a, false, false)
+	// Off is a real reading. It can arrive long after initial discovery.
+	p.store.SetField(a.VIN, "ClimateSeatCoolingFrontLeft", 0.0)
+	check(a, true, false)
+	check(b, false, false)
+	p.store.SetField(b.VIN, "ClimateSeatCoolingFrontRight", 2.0)
+	check(b, false, true)
+	p.store.SetField(a.VIN, "ClimateSeatCoolingFrontRight", 3.0)
+	check(a, true, true)
+	clear(rc.published)
+	p.store.SetField(a.VIN, "ClimateSeatCoolingFrontRight", 1.0)
+	p.ensureAnnounced(a)
+	if len(rc.published) != 0 {
+		t.Fatal("changing an existing level republished discovery")
+	}
+	// A later invalid reading means unknown state, not missing hardware.
+	p.store.SetField(a.VIN, "ClimateSeatCoolingFrontLeft", nil)
+	rc.published = map[string][]byte{}
+	p.resetAnnounced()
+	check(a, true, true)
+	check(b, false, true)
+}

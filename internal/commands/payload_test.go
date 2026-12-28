@@ -87,6 +87,9 @@ func TestHandle_RejectsUnrecognizedPayloads(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.key+"/"+strings.ReplaceAll(tc.payload, "\n", "\\n"), func(t *testing.T) {
 			r, sent := relayTo(t)
+			if strings.HasPrefix(tc.key, "seat_cooler_") {
+				r.store = cooledSeats()
+			}
 			r.Handle("VIN1", tc.key, tc.payload)
 			if got := sent(); got != tc.want {
 				t.Errorf("%s payload %q sent %q, want %q", tc.key, tc.payload, got, tc.want)

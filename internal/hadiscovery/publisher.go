@@ -41,9 +41,8 @@ type Publisher struct {
 	// MQTT on-connect callback, so it is guarded by annMu.
 	announced map[string]bool
 	annMu     sync.Mutex
-	// annRanges is the number-command bounds each VIN's discovery last
-	// advertised. When the car reports different limits, the device is
-	// announced again so HA's sliders match what the relay accepts.
+	// annRanges tracks the last number bounds and cooler support advertised
+	// for each VIN. Re-announce when either changes.
 	annRanges map[string]string
 	// annGen counts resets. A discovery pass that started before a reset
 	// does not record itself as done, so the pass after the reconnect
@@ -363,7 +362,7 @@ func (p *Publisher) numberRange(vin, key string, fallback commands.Range) comman
 	return fallback
 }
 
-// rangeSig summarizes the number bounds v's discovery advertises.
+// rangeSig includes the seat capabilities, not the changing cooling levels.
 func (p *Publisher) rangeSig(v config.Vehicle) string {
 	if p.relay == nil {
 		return ""
@@ -373,6 +372,8 @@ func (p *Publisher) rangeSig(v config.Vehicle) string {
 		rg := p.numberRange(v.VIN, k, commands.Range{})
 		fmt.Fprintf(&b, "%s=%g..%g;", k, rg.Min, rg.Max)
 	}
+	coolers := p.relay.SeatCoolers(v.VIN)
+	fmt.Fprintf(&b, "coolers=%t,%t;", coolers.Left, coolers.Right)
 	return b.String()
 }
 
@@ -820,10 +821,14 @@ func (p *Publisher) publishVehicleDiscovery(v config.Vehicle) error {
 		if !validMQTTTopic(topic) {
 			return fmt.Errorf("invalid mqtt topic %q", topic)
 		}
-		payload, err := json.Marshal(cfg)
-		if err != nil {
-			p.log.Error("marshal discovery config failed — skipping", "topic", topic, "err", err)
-			return err
+		payload := []byte{} // an explicit nil config clears retained discovery
+		if cfg != nil {
+			var err error
+			payload, err = json.Marshal(cfg)
+			if err != nil {
+				p.log.Error("marshal discovery config failed — skipping", "topic", topic, "err", err)
+				return err
+			}
 		}
 		tok := p.client.Publish(topic, 1, true, payload)
 		if !tok.WaitTimeout(pubTimeout) {
@@ -877,10 +882,15 @@ func (p *Publisher) publishVehicleDiscovery(v config.Vehicle) error {
 		recordErr(publish(topic, cfg))
 	}
 	if p.relay != nil {
+		coolers := p.relay.SeatCoolers(v.VIN)
 		for _, ce := range commands.Entities(p.cfg.Commands) {
-			cfg := p.commandDiscoveryConfig(v, ce, dev, origin)
 			topic := fmt.Sprintf("%s/%s/%s/cmd_%s/config", p.cfg.HA.DiscoveryPrefix, ce.Component, id, ce.Key)
-			recordErr(publish(topic, cfg))
+			if !coolers.Allows(ce.Key) {
+				// Remove stale retained discovery, including from an earlier build.
+				recordErr(publish(topic, nil))
+				continue
+			}
+			recordErr(publish(topic, p.commandDiscoveryConfig(v, ce, dev, origin)))
 		}
 	}
 	return firstErr
