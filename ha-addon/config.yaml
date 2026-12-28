@@ -14,6 +14,7 @@ arch:
   - aarch64
   - amd64
 init: false
+timeout: 30
 hassio_api: true            # required to read the MQTT service from the Supervisor
 services:
   - mqtt:want               # auto-use HA's MQTT broker if present (don't block if absent)

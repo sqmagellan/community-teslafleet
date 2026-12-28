@@ -9,6 +9,7 @@ services:
     # Or image: ghcr.io/sqmagellan/community-teslafleet:<version>
     build: .
     restart: unless-stopped
+    stop_grace_period: 30s
     ports:
       # Fleet API for TeslaMate. No authentication, and it serves live
       # location, so it binds to loopback. Use "4460:4460" only if TeslaMate
