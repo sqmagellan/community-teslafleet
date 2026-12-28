@@ -313,6 +313,9 @@ type Store struct {
 	now      func() time.Time
 	gen      atomic.Uint64
 
+	onChangeMu sync.RWMutex
+	onChange   map[*func(vin string)]struct{}
+
 	// allow restricts which VINs are accepted. When non-nil, only listed VINs are
 	// stored (an explicit allow-list from config). When nil (no VINs configured),
 	// every VIN seen on the stream is auto-registered — telemetry IS the source of
@@ -323,6 +326,33 @@ type Store struct {
 // Generation increments whenever accepted state changes, so periodic
 // persistence can skip unchanged snapshots.
 func (s *Store) Generation() uint64 { return s.gen.Load() }
+
+// OnChange calls fn with the VIN after every accepted change, until cancel. fn
+// runs on the ingest path, so it must return at once, and it must not call
+// OnChange or cancel. It is not called again once cancel has returned.
+func (s *Store) OnChange(fn func(vin string)) (cancel func()) {
+	s.onChangeMu.Lock()
+	defer s.onChangeMu.Unlock()
+	if s.onChange == nil {
+		s.onChange = map[*func(vin string)]struct{}{}
+	}
+	s.onChange[&fn] = struct{}{}
+	return func() {
+		s.onChangeMu.Lock()
+		defer s.onChangeMu.Unlock()
+		delete(s.onChange, &fn)
+	}
+}
+
+// changed records an accepted change. No vehicle lock may be held.
+func (s *Store) changed(vin string) {
+	s.gen.Add(1)
+	s.onChangeMu.RLock()
+	defer s.onChangeMu.RUnlock()
+	for fn := range s.onChange {
+		(*fn)(vin)
+	}
+}
 
 // New creates a Store pre-populated with the given VINs. Only pre-populated VINs
 // are tracked: telemetry for unknown VINs is dropped (get() is then a pure RLock
@@ -439,7 +469,7 @@ func (s *Store) SetFieldAt(vin, field string, value any, sourceAt time.Time) boo
 	v.lastV = now
 	v.restored = false
 	v.mu.Unlock()
-	s.gen.Add(1)
+	s.changed(vin)
 	return true
 }
 
@@ -498,7 +528,7 @@ func (s *Store) SetConnectivityAt(vin, status string, sourceAt time.Time) {
 		v.connSourceAt = sourceAt
 	}
 	v.mu.Unlock()
-	s.gen.Add(1)
+	s.changed(vin)
 }
 
 // Snapshot returns a deep-ish copy of a vehicle's current state.

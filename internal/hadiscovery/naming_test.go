@@ -244,7 +244,7 @@ func TestPublishStateDedupAndRefresh(t *testing.T) {
 	p.client = rc
 	p.announced["V"] = true
 
-	p.publishState()
+	p.publishAll()
 	if rc.counts["tgw/car/state"] != 1 {
 		t.Fatalf("first state publish count = %d, want 1", rc.counts["tgw/car/state"])
 	}
@@ -254,7 +254,7 @@ func TestPublishStateDedupAndRefresh(t *testing.T) {
 
 	// 2s later, unchanged: skipped.
 	now = now.Add(2 * time.Second)
-	p.publishState()
+	p.publishAll()
 	if rc.counts["tgw/car/state"] != 1 {
 		t.Errorf("unchanged state republished after 2s: count = %d", rc.counts["tgw/car/state"])
 	}
@@ -264,7 +264,7 @@ func TestPublishStateDedupAndRefresh(t *testing.T) {
 
 	// 60s later, unchanged: QoS-0 state refreshes once; QoS-1 tracker stays skipped.
 	now = now.Add(stateRefreshInterval)
-	p.publishState()
+	p.publishAll()
 	if rc.counts["tgw/car/state"] != 2 {
 		t.Errorf("state did not refresh after 60s: count = %d", rc.counts["tgw/car/state"])
 	}
@@ -275,7 +275,7 @@ func TestPublishStateDedupAndRefresh(t *testing.T) {
 	// Navigation ends (invalidated): retained destination cleared with empty payload.
 	st.SetField("V", store.FieldDestinationLocation, nil)
 	now = now.Add(2 * time.Second)
-	p.publishState()
+	p.publishAll()
 	if len(rc.published["tgw/car/destination"]) != 0 || rc.counts["tgw/car/destination"] != 2 {
 		t.Errorf("destination tracker not cleared on nav end: count=%d payload=%q",
 			rc.counts["tgw/car/destination"], rc.published["tgw/car/destination"])
@@ -284,13 +284,13 @@ func TestPublishStateDedupAndRefresh(t *testing.T) {
 	// Explicit HvacPowerStateUnknown clears climate_on instead of carrying forward.
 	st.SetField("V", store.FieldIsClimateOn, "HvacPowerStateOn")
 	now = now.Add(2 * time.Second)
-	p.publishState()
+	p.publishAll()
 	if p.lastState["V"]["climate_on"] != true {
 		t.Fatalf("climate_on = %v, want true", p.lastState["V"]["climate_on"])
 	}
 	st.SetField("V", store.FieldIsClimateOn, "HvacPowerStateUnknown")
 	now = now.Add(2 * time.Second)
-	p.publishState()
+	p.publishAll()
 	if _, ok := p.lastState["V"]["climate_on"]; ok {
 		t.Errorf("explicit unknown climate_on was resurrected by carryForward: %v", p.lastState["V"]["climate_on"])
 	}
@@ -298,13 +298,13 @@ func TestPublishStateDedupAndRefresh(t *testing.T) {
 	// Valid open window followed by WindowStateInvalid must not carry forward windows=true.
 	st.SetField("V", store.FieldWindowFd, "WindowStateOpened")
 	now = now.Add(2 * time.Second)
-	p.publishState()
+	p.publishAll()
 	if p.lastState["V"]["windows"] != true {
 		t.Fatalf("windows = %v, want true", p.lastState["V"]["windows"])
 	}
 	st.SetField("V", store.FieldWindowFd, "WindowStateInvalid")
 	now = now.Add(2 * time.Second)
-	p.publishState()
+	p.publishAll()
 	if _, ok := p.lastState["V"]["windows"]; ok {
 		t.Errorf("invalid window carried forward stale windows=%v", p.lastState["V"]["windows"])
 	}
@@ -315,14 +315,14 @@ func TestPublishStateDedupAndRefresh(t *testing.T) {
 	p.resetAnnounced()
 	p.announced["V"] = true
 	now = now.Add(2 * time.Second)
-	p.publishState()
+	p.publishAll()
 	if rc.counts["tgw/car/destination"] != prevDestCount+1 || len(rc.published["tgw/car/destination"]) != 0 {
 		t.Errorf("destination not cleared once after reconnect: count=%d prev=%d payload=%q",
 			rc.counts["tgw/car/destination"], prevDestCount, rc.published["tgw/car/destination"])
 	}
 	// Next tick stays deduped (does not re-send empty clears forever).
 	now = now.Add(2 * time.Second)
-	p.publishState()
+	p.publishAll()
 	if rc.counts["tgw/car/destination"] != prevDestCount+1 {
 		t.Errorf("destination clear repeated on idle tick: count=%d", rc.counts["tgw/car/destination"])
 	}
