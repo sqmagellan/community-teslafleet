@@ -77,6 +77,8 @@ func TestHandle_RejectsUnrecognizedPayloads(t *testing.T) {
 		{"climate_keeper", "kamp", ""},
 		{"seat_heater_front_left", "high", "remote_seat_heater_request"},
 		{"seat_heater_front_left", "hot", ""},
+		{"seat_cooler_front_left", "off", "remote_seat_cooler_request"},
+		{"seat_cooler_front_left", "cold", ""},
 		// lock
 		{"lock", "LOCK\n", "door_lock"},
 		{"lock", "UNLOCK", "door_unlock"},
@@ -85,6 +87,9 @@ func TestHandle_RejectsUnrecognizedPayloads(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.key+"/"+strings.ReplaceAll(tc.payload, "\n", "\\n"), func(t *testing.T) {
 			r, sent := relayTo(t)
+			if strings.HasPrefix(tc.key, "seat_cooler_") {
+				r.store = cooledSeats()
+			}
 			r.Handle("VIN1", tc.key, tc.payload)
 			if got := sent(); got != tc.want {
 				t.Errorf("%s payload %q sent %q, want %q", tc.key, tc.payload, got, tc.want)

@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/LasseLegarth/community-teslafleet/internal/store"
 )
 
 func testLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
@@ -333,6 +335,61 @@ func TestCabinOverheatFanOnly(t *testing.T) {
 			if got[k] != v {
 				t.Errorf("payload %q sent %s=%v, want %v", c.payload, k, got[k], v)
 			}
+		}
+	}
+}
+
+func cooledSeats() *store.Store {
+	st := store.New("VIN1")
+	st.SetField("VIN1", "ClimateSeatCoolingFrontLeft", 0.0)
+	st.SetField("VIN1", "ClimateSeatCoolingFrontRight", 2.0)
+	return st
+}
+
+// The cooler command counts from 1 (0 is Unknown) for both seat and level, unlike
+// the heater command. Heater numbering here would cool the wrong seat.
+func TestSeatCoolerNumbering(t *testing.T) {
+	fastWake(t)
+	f := newFakeCar()
+	defer f.close()
+	f.awake.Store(true)
+	r := f.relay()
+	r.store = cooledSeats()
+	for _, c := range []struct {
+		key, payload string
+		seat, level  float64
+	}{
+		{"seat_cooler_front_left", "off", 1, 1},
+		{"seat_cooler_front_left", "low", 1, 2},
+		{"seat_cooler_front_right", "medium", 2, 3},
+		{"seat_cooler_front_right", "high", 2, 4},
+	} {
+		f.lastBody.Store("")
+		r.Handle("VIN1", c.key, c.payload)
+		var got map[string]any
+		if err := json.Unmarshal([]byte(f.lastBody.Load().(string)), &got); err != nil {
+			t.Fatalf("%s %s: body %q: %v", c.key, c.payload, f.lastBody.Load(), err)
+		}
+		if got["seat_position"] != c.seat || got["seat_cooler_level"] != c.level {
+			t.Errorf("%s %s sent %v, want seat %v level %v", c.key, c.payload, got, c.seat, c.level)
+		}
+	}
+}
+
+func TestSeatCoolerRefusesUnreportedSeatBeforeWake(t *testing.T) {
+	fastWake(t)
+	f := newFakeCar()
+	defer f.close()
+	r := f.relay()
+	st := store.New("VIN1", "VIN2")
+	r.store = st
+	st.SetField("VIN1", "ClimateSeatCoolingFrontRight", 1.0)
+	st.SetField("VIN2", "ClimateSeatCoolingFrontLeft", 2.0)
+	for _, value := range []any{nil, false, -1.0, 1.5, 4.0, "bad"} {
+		st.SetField("VIN1", "ClimateSeatCoolingFrontLeft", value)
+		res := r.Handle("VIN1", "seat_cooler_front_left", "high")
+		if res.Outcome != OutcomeRejected || res.Reason == "" || f.commandCalls.Load() != 0 || f.wakeCalls.Load() != 0 {
+			t.Fatalf("level %v: result %+v, commands=%d wakes=%d", value, res, f.commandCalls.Load(), f.wakeCalls.Load())
 		}
 	}
 }

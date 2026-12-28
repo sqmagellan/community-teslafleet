@@ -7,8 +7,10 @@ This is the maintained fork of [LasseLegarth/community-teslafleet](https://githu
 ## What it does
 
 - **Home Assistant**: every signal the car streams becomes an MQTT discovery entity: sensors, covers, climate, locks and a device tracker.
-- **Commands**: charging, climate, locks, windows, frunk and trunk, seat heaters, Sentry and navigation. Commands for a car run one at a time, with per-car limits.
+- **Commands**: charging, climate, locks, windows, frunk and trunk, seat heaters and ventilated front seats, Sentry and navigation. Commands for a car run one at a time, with per-car limits.
 - **TeslaMate**: a local Fleet API and streaming WebSocket. An unmodified TeslaMate logs from the stream instead of Tesla's billed API.
+
+Each front seat cooler appears after that seat reports a cooling level, including off. The gateway rejects commands for an unreported cooler without waking the car. Enroll `ClimateSeatCoolingFrontLeft` and `ClimateSeatCoolingFrontRight` to receive those readings.
 
 Reading data never wakes the car. Commands do, and Tesla bills wakes and commands. Streaming alone usually stays within Tesla's free monthly credit.
 
