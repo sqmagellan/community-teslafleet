@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0: More reliable telemetry and token refresh (2026-12-28)
 
 - The gateway renews the Tesla access token ten minutes before it expires. A command can keep using the current token while the refresh runs.
 - The gateway syncs saved files to disk before replacing the previous copy, then syncs the directory. This protects the rotated refresh token and saved vehicle state during a power loss.
