@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The gateway renews the Tesla access token ten minutes before it expires. A command can keep using the current token while the refresh runs.
+- The gateway syncs saved files to disk before replacing the previous copy, then syncs the directory. This protects the rotated refresh token and saved vehicle state during a power loss.
+- The enrollment wizard reports errors saving its settings. A command that hits a rate limit after a token refresh can still retry once within the existing delay limit.
+
 ## 0.3.3: Home Assistant controls follow the car (2026-12-28)
 
 - **Command results.** A car can refuse a command even when the request returns HTTP 200. The gateway now reports the reason and lets you try again immediately. A reply that confirms the requested setting is already in effect still counts as success.

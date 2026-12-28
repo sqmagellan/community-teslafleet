@@ -26,7 +26,7 @@ func TestClientSecretFromConfig(t *testing.T) {
 	if got := s.clientSecret(); got != "from-config" {
 		t.Errorf("clientSecret() = %q, want the configured secret", got)
 	}
-	if got := s.client().clientSecret; got != "from-config" {
+	if got := s.client().ClientSecret; got != "from-config" {
 		t.Errorf("Tesla client secret = %q, want the configured secret", got)
 	}
 }

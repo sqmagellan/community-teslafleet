@@ -215,6 +215,10 @@ func main() {
 	if cfg.Commands.Enabled {
 		relay = commands.NewRelay(cfg.Commands, vins, st, log)
 		log.Info("command relay enabled", "proxy", cfg.Commands.ProxyURL)
+		go func(r *commands.Relay) {
+			r.WarmToken()
+			r.KeepTokenFresh(ctx)
+		}(relay)
 		// Prove the TLS hop now rather than at the first button press. The
 		// embedded proxy may still be starting, so try for about 30 s.
 		go func(r *commands.Relay) {
@@ -360,6 +364,15 @@ func main() {
 				_ = s.Shutdown(sctx)
 			}(s)
 		}
+	}
+	if relay != nil {
+		shutWG.Add(1)
+		go func() {
+			defer shutWG.Done()
+			if err := relay.Shutdown(sctx); err != nil {
+				log.Warn("command relay token shutdown timed out", "err", err)
+			}
+		}()
 	}
 	shutWG.Wait()
 	if sup != nil {

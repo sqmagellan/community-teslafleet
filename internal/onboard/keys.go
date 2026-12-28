@@ -58,8 +58,8 @@ type ProbeResult struct {
 }
 
 // ProbeWellKnown fetches https://<domain><WellKnownPath> and verifies it serves exactly
-// the expected public-key PEM — the single most common onboarding mistake. domain may
-// include a custom port (e.g. "example.com:8443"); it must be publicly reachable HTTPS.
+// the expected public-key PEM. The domain must
+// be a bare hostname; it must be publicly reachable HTTPS.
 func ProbeWellKnown(domain string, expectedPEM []byte) ProbeResult {
 	url := "https://" + strings.TrimRight(domain, "/") + WellKnownPath
 	r := ProbeResult{URL: url}

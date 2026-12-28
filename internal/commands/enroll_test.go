@@ -7,7 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/LasseLegarth/community-teslafleet/internal/teslaoauth"
 )
 
 // Tesla's vehicle-command proxy unmarshals this endpoint's body into
@@ -88,7 +89,7 @@ func TestEnroll_SendsEnvelope(t *testing.T) {
 	defer srv.Close()
 
 	r := &Relay{
-		tm:        &tokenManager{access: "tok", expiry: time.Now().Add(time.Hour), log: testLogger(), client: http.DefaultClient},
+		tm:        teslaoauth.NewStaticTokenManagerForTest("tok", testLogger()),
 		proxy:     srv.URL,
 		client:    http.DefaultClient,
 		log:       testLogger(),

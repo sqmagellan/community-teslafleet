@@ -24,6 +24,8 @@ import (
 	"time"
 
 	"github.com/LasseLegarth/community-teslafleet/internal/enroll"
+	"github.com/LasseLegarth/community-teslafleet/internal/fsutil"
+	"github.com/LasseLegarth/community-teslafleet/internal/teslaoauth"
 )
 
 //go:embed templates/*.html
@@ -86,19 +88,19 @@ type TokenOwner interface {
 // State is the persisted onboarding progress (no secrets in here; the private key and
 // client secret live in separate 0600 files).
 type State struct {
-	Domain      string         `json:"domain"`
-	ClientID    string         `json:"client_id"`
-	FleetAPI    string         `json:"fleet_api,omitempty"`
-	HasKeys     bool           `json:"has_keys"`
-	SecretSet   bool           `json:"secret_set"`
-	PartnerDone bool           `json:"partner_done"`
-	TokenSet    bool           `json:"token_set"`
-	Vehicles    []teslaVehicle `json:"vehicles,omitempty"`
-	LastProbe   *ProbeResult   `json:"last_probe,omitempty"`
-	Profile     string         `json:"profile"`
-	Port        int            `json:"port"`
-	Hostname    string         `json:"hostname,omitempty"`
-	Notice      string         `json:"-"` // transient one-shot message
+	Domain      string               `json:"domain"`
+	ClientID    string               `json:"client_id"`
+	FleetAPI    string               `json:"fleet_api,omitempty"`
+	HasKeys     bool                 `json:"has_keys"`
+	SecretSet   bool                 `json:"secret_set"`
+	PartnerDone bool                 `json:"partner_done"`
+	TokenSet    bool                 `json:"token_set"`
+	Vehicles    []teslaoauth.Vehicle `json:"vehicles,omitempty"`
+	LastProbe   *ProbeResult         `json:"last_probe,omitempty"`
+	Profile     string               `json:"profile"`
+	Port        int                  `json:"port"`
+	Hostname    string               `json:"hostname,omitempty"`
+	Notice      string               `json:"-"` // transient one-shot message
 }
 
 // telemetryHostname is the host the car is told to stream to: State.Hostname,
@@ -134,7 +136,7 @@ func (s *Store) secretPath() string  { return filepath.Join(s.dir, "client-secre
 
 func (s *Store) saveState() error {
 	b, _ := json.MarshalIndent(s.st, "", "  ")
-	return atomicWrite(s.statePath(), b, 0o600)
+	return fsutil.AtomicWrite(s.statePath(), b, 0o600)
 }
 
 func (s *Store) generateKeys() error {
@@ -142,10 +144,10 @@ func (s *Store) generateKeys() error {
 	if err != nil {
 		return err
 	}
-	if err := atomicWrite(s.privatePath(), kp.PrivatePEM, 0o600); err != nil {
+	if err := fsutil.AtomicWrite(s.privatePath(), kp.PrivatePEM, 0o600); err != nil {
 		return err
 	}
-	if err := atomicWrite(s.publicPath(), kp.PublicPEM, 0o644); err != nil {
+	if err := fsutil.AtomicWrite(s.publicPath(), kp.PublicPEM, 0o644); err != nil {
 		return err
 	}
 	s.st.HasKeys = true
@@ -171,42 +173,8 @@ func (s *Store) keysPresent() bool {
 
 func (s *Store) publicPEM() ([]byte, error) { return os.ReadFile(s.publicPath()) }
 func (s *Store) clientSecret() string       { b, _ := os.ReadFile(s.secretPath()); return string(b) }
-func (s *Store) saveSecret(v string) error  { return atomicWrite(s.secretPath(), []byte(v), 0o600) }
-
-// atomicWrite replaces path with b. Each call writes its own temp file: a
-// fixed name let two concurrent saves write into one file, and the second
-// writer's open descriptor kept changing the file after the first renamed it.
-func atomicWrite(path string, b []byte, mode os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	ok := false
-	defer func() {
-		if !ok {
-			_ = os.Remove(tmp)
-		}
-	}()
-	if _, err := f.Write(b); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Chmod(mode); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	ok = true
-	return nil
+func (s *Store) saveSecret(v string) error {
+	return fsutil.AtomicWrite(s.secretPath(), []byte(v), 0o600)
 }
 
 // Server is the onboarding wizard.
@@ -220,6 +188,7 @@ type Server struct {
 	signInMu  sync.Mutex
 	signIn    *pendingSignIn // the sign-in started last, until finished
 	signInGen uint64         // incremented on every sign-in start or token paste
+	enrollMu  sync.Mutex     // serializes read-write-state commits across saveEnrollment/enroll
 	now       func() time.Time
 }
 
@@ -251,11 +220,11 @@ func NewServer(opts Options, log *slog.Logger) (*Server, error) {
 }
 
 // client builds a Tesla API client from config + the wizard's stored creds.
-func (s *Server) client() *teslaClient {
+func (s *Server) client() *teslaoauth.Client {
 	s.store.mu.Lock()
 	fleetAPI, clientID := s.fleetAPILocked(), s.store.st.ClientID
 	s.store.mu.Unlock()
-	return newTeslaClient(s.opts.AuthHost, s.opts.AuthPath, fleetAPI,
+	return teslaoauth.NewClient(s.opts.AuthHost, s.opts.AuthPath, fleetAPI,
 		clientID, s.clientSecret())
 }
 
@@ -401,7 +370,7 @@ type view struct {
 	Profile     string // saved profile, else the default
 	Profiles    []string
 	Estimate    enroll.Estimate
-	Enrolling   []teslaVehicle // the cars step 7 enrolls
+	Enrolling   []teslaoauth.Vehicle // the cars step 7 enrolls
 	RedirectURI string
 	Scopes      string
 	Commands    bool
@@ -479,11 +448,11 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, notice string) {
 		State:       st,
 		Profiles:    enroll.Profiles,
 		RedirectURI: s.opts.RedirectURI,
-		Scopes:      userScopes(s.opts.Commands),
+		Scopes:      teslaoauth.UserScopes(s.opts.Commands),
 		Commands:    s.opts.Commands,
 	}
 	if st.Domain != "" {
-		v.PairingURL = pairingURL(st.Domain)
+		v.PairingURL = teslaoauth.PairingURL(st.Domain)
 	}
 	prof := st.Profile
 	if prof == "" {
@@ -510,7 +479,7 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 func (s *Server) saveDomain(w http.ResponseWriter, r *http.Request) {
 	domain := strings.TrimSpace(r.FormValue("domain"))
 	if domain != "" && !validDomain(domain) {
-		s.render(w, r, "✗ Domain must be a bare host name (optionally host:port), with no https:// or path.")
+		s.render(w, r, "✗ Domain must be a bare host name (for example telemetry.example.com), with no https://, port, or path.")
 		return
 	}
 	fleetAPI := strings.TrimRight(strings.TrimSpace(r.FormValue("fleet_api")), "/")
@@ -582,8 +551,12 @@ func (s *Server) probe(w http.ResponseWriter, r *http.Request) {
 	res := ProbeWellKnown(domain, pub)
 	s.store.mu.Lock()
 	s.store.st.LastProbe = &res
-	_ = s.store.saveState()
+	saveErr := s.store.saveState()
 	s.store.mu.Unlock()
+	if saveErr != nil {
+		s.render(w, r, "✗ Could not save probe result: "+saveErr.Error())
+		return
+	}
 	s.home(w, r)
 }
 
@@ -595,14 +568,18 @@ func (s *Server) registerPartner(w http.ResponseWriter, r *http.Request) {
 		s.render(w, r, "✗ Need domain, client_id, client_secret and a Fleet API URL first.")
 		return
 	}
-	if err := s.client().registerPartner(domain); err != nil {
+	if err := s.client().RegisterPartner(domain); err != nil {
 		s.render(w, r, "✗ Partner registration failed: "+err.Error())
 		return
 	}
 	s.store.mu.Lock()
 	s.store.st.PartnerDone = true
-	_ = s.store.saveState()
+	saveErr := s.store.saveState()
 	s.store.mu.Unlock()
+	if saveErr != nil {
+		s.render(w, r, "⚠ Partner account registered for "+domain+", but could not save local state: "+saveErr.Error())
+		return
+	}
 	s.render(w, r, "✓ Partner account registered for "+domain)
 }
 
@@ -625,8 +602,12 @@ func (s *Server) pasteToken(w http.ResponseWriter, r *http.Request) {
 	}
 	s.store.mu.Lock()
 	s.store.st.TokenSet = true
-	_ = s.store.saveState()
+	saveErr := s.store.saveState()
 	s.store.mu.Unlock()
+	if saveErr != nil {
+		s.render(w, r, "⚠ Refresh token saved, but could not save local state: "+saveErr.Error())
+		return
+	}
 	msg := "✓ Refresh token saved. Restart the gateway to use it for commands."
 	if s.opts.Tokens != nil {
 		msg = "✓ Refresh token saved and in use. No restart needed."
@@ -658,7 +639,7 @@ func (s *Server) startSignIn(w http.ResponseWriter, r *http.Request) {
 	s.signInGen++
 	s.signIn = &pendingSignIn{state: state, at: s.now(), gen: s.signInGen}
 	s.signInMu.Unlock()
-	http.Redirect(w, r, s.client().authorizeURL(s.opts.RedirectURI, state, userScopes(s.opts.Commands)),
+	http.Redirect(w, r, s.client().AuthorizeURL(s.opts.RedirectURI, state, teslaoauth.UserScopes(s.opts.Commands)),
 		http.StatusSeeOther)
 }
 
@@ -701,7 +682,7 @@ func (s *Server) finishSignIn(w http.ResponseWriter, r *http.Request) {
 		s.render(w, r, "✗ The address has no authorization code. Press Sign in with Tesla again.")
 		return
 	}
-	tok, err := s.client().exchangeCode(q.Get("code"), s.opts.RedirectURI)
+	tok, err := s.client().ExchangeCode(q.Get("code"), s.opts.RedirectURI)
 	if err != nil {
 		s.render(w, r, "✗ Code exchange failed: "+err.Error())
 		return
@@ -720,8 +701,12 @@ func (s *Server) finishSignIn(w http.ResponseWriter, r *http.Request) {
 	}
 	s.store.mu.Lock()
 	s.store.st.TokenSet = true
-	_ = s.store.saveState()
+	saveErr = s.store.saveState()
 	s.store.mu.Unlock()
+	if saveErr != nil {
+		s.render(w, r, "⚠ Signed in with Tesla and saved refresh token, but could not save local state: "+saveErr.Error())
+		return
+	}
 	msg := "✓ Signed in with Tesla; refresh token saved. Restart the gateway to use it for commands."
 	if s.opts.Tokens != nil {
 		msg = "✓ Signed in with Tesla; refresh token saved and in use. No restart needed."
@@ -741,24 +726,33 @@ func (s *Server) listVehicles(w http.ResponseWriter, r *http.Request) {
 		s.render(w, r, "✗ Provide an access token, or save a refresh token first.")
 		return
 	}
-	vs, err := s.client().vehicles(tok)
+	vs, err := s.client().Vehicles(tok)
 	if err != nil {
 		s.render(w, r, "✗ List vehicles failed: "+err.Error())
 		return
 	}
 	s.store.mu.Lock()
 	s.store.st.Vehicles = vs
-	_ = s.store.saveState()
+	saveErr := s.store.saveState()
 	s.store.mu.Unlock()
-	s.render(w, r, "✓ Found "+itoa(len(vs))+" vehicle(s). Pair each one with the link below, then enroll.")
+	if saveErr != nil {
+		s.render(w, r, "⚠ Found "+strconv.Itoa(len(vs))+" vehicle(s), but could not save local state: "+saveErr.Error())
+		return
+	}
+	s.render(w, r, "✓ Found "+strconv.Itoa(len(vs))+" vehicle(s). Pair each one with the link below, then enroll.")
 }
 
 // saveEnrollment generates an ftc.json from the chosen profile + endpoint and writes it
-// to the gateway's enroll file (used by step 7 / the relay).
+// to the gateway's enroll file (used by step 7 / the relay). Validates the CA chain and
+// writes ftc.json before committing UI state so a failed write never leaves UI and file out of sync.
 func (s *Server) saveEnrollment(w http.ResponseWriter, r *http.Request) {
+	s.enrollMu.Lock()
+	defer s.enrollMu.Unlock()
 	profile := strings.TrimSpace(r.FormValue("profile"))
 	port, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("port")))
 	s.store.mu.Lock()
+	newHostname := s.store.st.Hostname
+	hasHostname := false
 	if _, ok := r.PostForm["hostname"]; ok {
 		raw := strings.TrimSpace(r.PostFormValue("hostname"))
 		if raw != "" && !validHost(raw) {
@@ -771,12 +765,13 @@ func (s *Server) saveEnrollment(w http.ResponseWriter, r *http.Request) {
 		if strings.EqualFold(raw, s.store.st.Domain) {
 			raw = ""
 		}
-		s.store.st.Hostname = raw
+		newHostname = raw
+		hasHostname = true
 	}
-	hostname := s.store.st.telemetryHostname()
-	s.store.st.Profile = profile
-	s.store.st.Port = port
-	_ = s.store.saveState()
+	hostname := newHostname
+	if hostname == "" {
+		hostname = s.store.st.Domain
+	}
 	s.store.mu.Unlock()
 
 	ftc := enroll.Generate(profile, hostname, port)
@@ -797,16 +792,31 @@ func (s *Server) saveEnrollment(w http.ResponseWriter, r *http.Request) {
 		s.render(w, r, "✗ Could not build config: "+err.Error())
 		return
 	}
-	if err := atomicWrite(s.opts.EnrollFile, b, 0o600); err != nil {
+	if err := fsutil.AtomicWrite(s.opts.EnrollFile, b, 0o600); err != nil {
 		s.render(w, r, "✗ Could not write "+s.opts.EnrollFile+": "+err.Error())
 		return
 	}
+
+	s.store.mu.Lock()
+	if hasHostname {
+		s.store.st.Hostname = newHostname
+	}
+	s.store.st.Profile = profile
+	s.store.st.Port = port
+	saveErr := s.store.saveState()
+	s.store.mu.Unlock()
+	if saveErr != nil {
+		s.render(w, r, "⚠ Saved "+s.opts.EnrollFile+", but could not save local state: "+saveErr.Error())
+		return
+	}
 	est := enroll.EstimateCost(ftc)
-	s.render(w, r, "✓ Saved enrollment ("+itoa(est.EnrolledFields)+" signals, profile "+profile+"). Now enroll below.")
+	s.render(w, r, "✓ Saved enrollment ("+strconv.Itoa(est.EnrolledFields)+" signals, profile "+profile+"). Now enroll below.")
 }
 
 func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
+	s.enrollMu.Lock()
 	payload, err := os.ReadFile(s.opts.EnrollFile)
+	s.enrollMu.Unlock()
 	if err != nil {
 		s.render(w, r, "✗ No enrollment config at "+s.opts.EnrollFile+". Save one in step 6b first.")
 		return
@@ -841,7 +851,7 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 		s.render(w, r, "✗ Token refresh failed: "+err.Error())
 		return
 	}
-	res, err := postEnroll(s.opts.ProxyURL, at, body, s.opts.ProxyTLS)
+	res, err := teslaoauth.PostEnroll(s.opts.ProxyURL, at, body, s.opts.ProxyTLS)
 	if err != nil {
 		s.render(w, r, "✗ Enroll failed: "+err.Error())
 		return
@@ -852,7 +862,7 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 // enrollNotice reports Tesla's answer: a skipped car needs action (the key
 // paired, newer firmware, a free config slot), so it is never hidden behind
 // "sent".
-func enrollNotice(res enrollResult) string {
+func enrollNotice(res teslaoauth.EnrollResult) string {
 	if res.Updated == nil {
 		raw := res.Raw
 		if len(raw) > 300 {
@@ -860,8 +870,8 @@ func enrollNotice(res enrollResult) string {
 		}
 		return "Telemetry config sent; Tesla answered: " + raw
 	}
-	sk := res.skipped()
-	msg := "Telemetry config taken by " + itoa(*res.Updated) + " car(s); a car adopts it once awake."
+	sk := res.SkippedSummary()
+	msg := "Telemetry config taken by " + strconv.Itoa(*res.Updated) + " car(s); a car adopts it once awake."
 	switch {
 	case *res.Updated > 0 && len(sk) == 0:
 		msg = "✓ " + msg
@@ -872,7 +882,7 @@ func enrollNotice(res enrollResult) string {
 	}
 	if len(sk) > 0 {
 		msg += " Tesla skipped " + strings.Join(sk, ", ") + "."
-		if res.hasReason("missing_key") {
+		if res.HasReason("missing_key") {
 			msg += " missing_key: pair the key with the link in step 6, then enroll again."
 		}
 	}
@@ -881,11 +891,11 @@ func enrollNotice(res enrollResult) string {
 
 // enrolling is the listed cars step 7 enrolls: the configured ones, or all
 // when none are configured.
-func (s *Server) enrolling(listed []teslaVehicle) []teslaVehicle {
+func (s *Server) enrolling(listed []teslaoauth.Vehicle) []teslaoauth.Vehicle {
 	if len(s.opts.VINs) == 0 {
 		return listed
 	}
-	out := make([]teslaVehicle, 0, len(listed))
+	out := make([]teslaoauth.Vehicle, 0, len(listed))
 	for _, v := range listed {
 		if slices.Contains(s.opts.VINs, v.VIN) {
 			out = append(out, v)
@@ -936,12 +946,12 @@ func (s *Server) accessToken() (string, error) {
 	if rt == "" {
 		return "", fmt.Errorf("no refresh token saved")
 	}
-	t, err := s.client().refresh(rt)
+	t, err := s.client().Refresh(rt)
 	if err != nil {
 		return "", err
 	}
 	if t.Refresh != "" && t.Refresh != rt && s.opts.TokenCache != "" {
-		if err := atomicWrite(s.opts.TokenCache, []byte(t.Refresh), 0o600); err != nil {
+		if err := fsutil.AtomicWrite(s.opts.TokenCache, []byte(t.Refresh), 0o600); err != nil {
 			// The old token is already spent, so failing to record the new one
 			// loses the credential entirely. Say so loudly.
 			s.log.Error("could not persist rotated refresh token — re-paste one in the wizard",
@@ -964,7 +974,7 @@ func (s *Server) saveRefreshToken(tok string) error {
 		// Returning nil here reported "saved" for a token stored nowhere.
 		return fmt.Errorf("no token_cache path is configured, so the token cannot be stored")
 	}
-	return atomicWrite(s.opts.TokenCache, []byte(tok), 0o600)
+	return fsutil.AtomicWrite(s.opts.TokenCache, []byte(tok), 0o600)
 }
 
 func (s *Server) readTokenCache() string {

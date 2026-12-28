@@ -105,3 +105,35 @@ func TestServer_BasicAuth(t *testing.T) {
 		t.Errorf("auth GET = %d, want 200", rr.Code)
 	}
 }
+
+func TestSaveDomainRejectsPortAndSaveEnrollmentIsAtomic(t *testing.T) {
+	s, dir := newTestServer(t)
+	h := s.Handler()
+
+	// Port in domain must be rejected cleanly with updated message (no host:port).
+	rr := httptest.NewRecorder()
+	req := loopbackReq(http.MethodPost, "/domain", strings.NewReader("domain=example.com:8443"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	h.ServeHTTP(rr, req)
+	if !strings.Contains(rr.Body.String(), "no https://, port, or path") {
+		t.Fatalf("expected updated domain validation message, got: %s", rr.Body.String())
+	}
+
+	// Failing to write EnrollFile (pointing it at an existing directory) must NOT
+	// commit profile/port into state.json.
+	badEnroll := filepath.Join(dir, "enroll-dir")
+	if err := os.MkdirAll(badEnroll, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s.opts.EnrollFile = badEnroll
+	rr = httptest.NewRecorder()
+	req = loopbackReq(http.MethodPost, "/enroll-config", strings.NewReader("profile=live&port=8443"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	h.ServeHTTP(rr, req)
+	s.store.mu.Lock()
+	prof := s.store.st.Profile
+	s.store.mu.Unlock()
+	if prof != "" {
+		t.Errorf("state.Profile mutated to %q despite EnrollFile write failure", prof)
+	}
+}

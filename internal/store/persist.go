@@ -5,8 +5,9 @@ import (
 	"encoding/json"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"time"
+
+	"github.com/LasseLegarth/community-teslafleet/internal/fsutil"
 )
 
 // persistedVehicle is the on-disk form of one vehicle's last-known state.
@@ -46,15 +47,7 @@ func (s *Store) Save(path string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	_ = os.Chmod(tmp, 0o600)
-	return os.Rename(tmp, path) // atomic replace
+	return fsutil.AtomicWrite(path, data, 0o600)
 }
 
 // Load restores field values previously written by Save, merging them into the

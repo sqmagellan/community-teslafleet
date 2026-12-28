@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/LasseLegarth/community-teslafleet/internal/enroll"
+	"github.com/LasseLegarth/community-teslafleet/internal/teslaoauth"
 )
 
 func form(method, target string, vals url.Values) *http.Request {
@@ -124,7 +125,7 @@ func TestServer_EnrollSendsTheEnvelope(t *testing.T) {
 		t.Fatalf("enrolled with no cars known: sent=%q", got)
 	}
 
-	s.store.st.Vehicles = []teslaVehicle{{VIN: "VIN1"}}
+	s.store.st.Vehicles = []teslaoauth.Vehicle{{VIN: "VIN1"}}
 	write("")
 	h.ServeHTTP(httptest.NewRecorder(), form(http.MethodPost, "/enroll", nil))
 	if got != nil {
