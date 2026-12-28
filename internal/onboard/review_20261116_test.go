@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/LasseLegarth/community-teslafleet/internal/fsutil"
 )
 
 // same-site is a sibling origin (another subdomain), not this wizard. It
@@ -75,7 +77,7 @@ func TestAtomicWrite_ConcurrentWritersLeaveOneWholeFile(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := atomicWrite(path, b, 0o600); err != nil {
+			if err := fsutil.AtomicWrite(path, b, 0o600); err != nil {
 				t.Errorf("atomicWrite: %v", err)
 			}
 		}()

@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/LasseLegarth/community-teslafleet/internal/teslaoauth"
 )
 
 // answering is a relay whose proxy gives every command the same 200 body, and
@@ -22,7 +24,7 @@ func answering(t *testing.T, body string) (*Relay, *atomic.Int32) {
 	}))
 	t.Cleanup(srv.Close)
 	return &Relay{
-		tm:        &tokenManager{access: "tok", expiry: time.Now().Add(time.Hour), log: testLogger(), client: http.DefaultClient},
+		tm:        teslaoauth.NewStaticTokenManagerForTest("tok", testLogger()),
 		proxy:     srv.URL,
 		client:    http.DefaultClient,
 		apiClient: http.DefaultClient,

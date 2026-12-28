@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/LasseLegarth/community-teslafleet/internal/store"
+	"github.com/LasseLegarth/community-teslafleet/internal/teslaoauth"
 )
 
 func testLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
@@ -94,7 +95,7 @@ func (f *fakeCar) close() {
 
 func (f *fakeCar) relay() *Relay {
 	return &Relay{
-		tm:        &tokenManager{access: "tok", expiry: time.Now().Add(time.Hour), log: testLogger(), client: http.DefaultClient},
+		tm:        teslaoauth.NewStaticTokenManagerForTest("tok", testLogger()),
 		proxy:     f.proxy.URL,
 		client:    http.DefaultClient,
 		apiClient: http.DefaultClient,

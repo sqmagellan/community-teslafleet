@@ -1,17 +1,21 @@
 package commands
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/LasseLegarth/community-teslafleet/internal/config"
+	"github.com/LasseLegarth/community-teslafleet/internal/teslaoauth"
 )
 
 // rotatingAuth is Tesla's actual behaviour: a refresh token is single-use, and
@@ -62,13 +66,14 @@ func configCommandsFor(authHost, cache string) config.Commands {
 	}
 }
 
-func newRotatingTM(t *testing.T, a *rotatingAuth, seed string) (*tokenManager, string) {
+func newRotatingTM(t *testing.T, a *rotatingAuth, seed string) (*teslaoauth.TokenManager, string) {
 	t.Helper()
 	cache := filepath.Join(t.TempDir(), "refresh_token")
 	if err := os.WriteFile(cache, []byte(seed), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	tm := newTokenManager(configCommandsFor(a.srv.URL, cache), testLogger())
+	cfg := configCommandsFor(a.srv.URL, cache)
+	tm := teslaoauth.NewTokenManager(cfg.AuthHost, cfg.AuthPath, cfg.ClientID, cfg.ClientSecret, cfg.RefreshToken, cfg.TokenCache, testLogger())
 	return tm, cache
 }
 
@@ -79,7 +84,7 @@ func TestTokenManager_PersistsRotation(t *testing.T) {
 	defer a.close()
 	tm, cache := newRotatingTM(t, a, "seed")
 
-	if _, err := tm.token(); err != nil {
+	if _, err := tm.Token(); err != nil {
 		t.Fatalf("first refresh: %v", err)
 	}
 	onDisk, _ := os.ReadFile(cache)
@@ -88,8 +93,9 @@ func TestTokenManager_PersistsRotation(t *testing.T) {
 	}
 
 	// A restart reads the file and must still authenticate.
-	tm2 := newTokenManager(configCommandsFor(a.srv.URL, cache), testLogger())
-	if _, err := tm2.token(); err != nil {
+	cfg2 := configCommandsFor(a.srv.URL, cache)
+	tm2 := teslaoauth.NewTokenManager(cfg2.AuthHost, cfg2.AuthPath, cfg2.ClientID, cfg2.ClientSecret, cfg2.RefreshToken, cfg2.TokenCache, testLogger())
+	if _, err := tm2.Token(); err != nil {
 		t.Fatalf("refresh after restart: %v", err)
 	}
 	if a.rejects.Load() != 0 {
@@ -111,7 +117,7 @@ func TestTokenManager_ConcurrentCallersDoNotDoubleSpend(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, errs[i] = tm.token()
+			_, errs[i] = tm.Token()
 		}(i)
 	}
 	wg.Wait()
@@ -157,5 +163,60 @@ func TestRelay_SetRefreshToken(t *testing.T) {
 	}
 	if err := r.SetRefreshToken("   "); err == nil {
 		t.Error("SetRefreshToken accepted an empty token")
+	}
+}
+
+func TestTokenManager_ShutdownWaitsForInflightPersist(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var mux = http.NewServeMux()
+	mux.HandleFunc("POST /oauth2/v3/token", func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "access-new",
+			"refresh_token": "refresh-rotated",
+			"expires_in":    28800,
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	cache := filepath.Join(t.TempDir(), "refresh_token")
+	if err := os.WriteFile(cache, []byte("seed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tm := teslaoauth.NewTokenManager(srv.URL, "/oauth2/v3", "client", "", "seed", cache, testLogger())
+
+	tokErr := make(chan error, 1)
+	go func() {
+		_, err := tm.Token()
+		tokErr <- err
+	}()
+	<-started
+
+	// A canceled wait still closes admission. The in-flight refresh is
+	// blocked on release, so Shutdown cannot finish draining yet.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := tm.Shutdown(ctx); err != context.Canceled {
+		close(release)
+		t.Fatalf("Shutdown with blocked refresh = %v, want context.Canceled", err)
+	}
+	if _, err := tm.Token(); err == nil || !strings.Contains(err.Error(), "shutting down") {
+		t.Errorf("new Token() during Shutdown = %v, want shutting down error", err)
+	}
+
+	close(release)
+	drain, stop := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stop()
+	if err := tm.Shutdown(drain); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if err := <-tokErr; err != nil {
+		t.Fatalf("in-flight Token: %v", err)
+	}
+	if got, err := os.ReadFile(cache); err != nil || string(got) != "refresh-rotated" {
+		t.Errorf("cache = %q (%v), want refresh-rotated persisted before Shutdown returned", got, err)
 	}
 }

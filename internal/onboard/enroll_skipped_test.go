@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/LasseLegarth/community-teslafleet/internal/enroll"
+	"github.com/LasseLegarth/community-teslafleet/internal/teslaoauth"
 )
 
 // Tesla answers a fleet_telemetry_config with the cars it skipped and why
@@ -37,7 +38,7 @@ func enrollAnswer(t *testing.T, answer string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.store.st.Vehicles = []teslaVehicle{{VIN: "VINS"}, {VIN: "VINY"}}
+	s.store.st.Vehicles = []teslaoauth.Vehicle{{VIN: "VINS"}, {VIN: "VINY"}}
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, form(http.MethodPost, "/enroll", nil))
 	return notice(t, rr.Body.String())

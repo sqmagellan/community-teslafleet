@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/LasseLegarth/community-teslafleet/internal/store"
+	"github.com/LasseLegarth/community-teslafleet/internal/teslaoauth"
 )
 
 type fakeLocator map[string]store.Snapshot
@@ -161,21 +162,21 @@ func TestUnsavedRotatedTokenIsReportedAndRetried(t *testing.T) {
 	}
 	cfg := configCommandsFor(a.srv.URL, filepath.Join(notADir, "refresh_token"))
 	cfg.RefreshToken = "seed"
-	tm := newTokenManager(cfg, testLogger())
+	tm := teslaoauth.NewTokenManager(cfg.AuthHost, cfg.AuthPath, cfg.ClientID, cfg.ClientSecret, cfg.RefreshToken, cfg.TokenCache, testLogger())
 
-	if _, err := tm.token(); err != nil {
+	if _, err := tm.Token(); err != nil {
 		t.Fatalf("token: %v", err)
 	}
-	if st := tm.status(); !strings.HasPrefix(st, "rotated refresh token not saved") {
+	if st := tm.Status(); !strings.HasPrefix(st, "rotated refresh token not saved") {
 		t.Fatalf("status after a failed save = %q", st)
 	}
 
 	good := filepath.Join(dir, "refresh_token")
-	tm.cachePath = good
-	if _, err := tm.token(); err != nil {
+	tm.SetCachePathForTest(good)
+	if _, err := tm.Token(); err != nil {
 		t.Fatalf("token: %v", err)
 	}
-	if st := tm.status(); st != "ok" {
+	if st := tm.Status(); st != "ok" {
 		t.Errorf("status after the retry = %q, want ok", st)
 	}
 	b, err := os.ReadFile(good)
@@ -198,5 +199,45 @@ func TestRetryDelay(t *testing.T) {
 	}
 	if _, ok := retryDelay(http.Header{}, []byte("slow down")); ok {
 		t.Error("no delay given, but retry allowed")
+	}
+}
+
+func TestPost_Retry401Then429(t *testing.T) {
+	a := newRotatingAuth("seed")
+	defer a.close()
+	tm, _ := newRotatingTM(t, a, "seed")
+	if _, err := tm.Token(); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		switch n {
+		case 1:
+			w.WriteHeader(http.StatusUnauthorized)
+		case 2:
+			if r.Header.Get("Authorization") != "Bearer access-2" {
+				t.Errorf("second attempt auth = %q, want Bearer access-2", r.Header.Get("Authorization"))
+			}
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+		default:
+			_, _ = w.Write([]byte(`{"response":{"result":true}}`))
+		}
+	}))
+	defer srv.Close()
+
+	r := &Relay{
+		tm:     tm,
+		proxy:  srv.URL,
+		client: http.DefaultClient,
+		log:    testLogger(),
+	}
+	if err := r.post(srv.URL+"/api/1/vehicles/VIN1/command/honk_horn", nil); err != nil {
+		t.Fatalf("post failed on 401 -> 429 -> 200: %v", err)
+	}
+	if got := calls.Load(); got != 3 {
+		t.Errorf("calls = %d, want 3", got)
 	}
 }

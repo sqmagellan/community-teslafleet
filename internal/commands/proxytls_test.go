@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/LasseLegarth/community-teslafleet/internal/config"
+	"github.com/LasseLegarth/community-teslafleet/internal/teslaoauth"
 )
 
 // tlsProxy is a fake vehicle-command proxy on TLS. httptest's certificate
@@ -40,7 +41,7 @@ func relayWithTLS(t *testing.T, url string, cfg config.Commands) *Relay {
 		t.Fatalf("ProxyTLSConfig: %v", err)
 	}
 	return &Relay{
-		tm:          &tokenManager{access: "tok", expiry: time.Now().Add(time.Hour), log: testLogger(), client: http.DefaultClient},
+		tm:          teslaoauth.NewStaticTokenManagerForTest("tok", testLogger()),
 		proxy:       url,
 		client:      NewProxyClient(tc),
 		apiClient:   http.DefaultClient,

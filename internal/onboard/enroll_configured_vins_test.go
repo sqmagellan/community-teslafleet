@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/LasseLegarth/community-teslafleet/internal/enroll"
+	"github.com/LasseLegarth/community-teslafleet/internal/teslaoauth"
 )
 
 // Step 7 enrolled every car on the account. A gateway configured for some of
@@ -40,7 +41,7 @@ func enrollWith(t *testing.T, configured []string, listed ...string) ([]string, 
 		t.Fatal(err)
 	}
 	for _, v := range listed {
-		s.store.st.Vehicles = append(s.store.st.Vehicles, teslaVehicle{VIN: v})
+		s.store.st.Vehicles = append(s.store.st.Vehicles, teslaoauth.Vehicle{VIN: v})
 	}
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, form(http.MethodPost, "/enroll", nil))
@@ -86,7 +87,7 @@ func TestStep7ShowsWhichCarsEnroll(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.store.st.Vehicles = []teslaVehicle{{VIN: "VINS", DisplayName: "S"}, {VIN: "VINY", DisplayName: "Y"}}
+	s.store.st.Vehicles = []teslaoauth.Vehicle{{VIN: "VINS", DisplayName: "S"}, {VIN: "VINY", DisplayName: "Y"}}
 	rr := httptest.NewRecorder()
 	s.page(rr, loopbackReq(http.MethodGet, "/", nil))
 	page := rr.Body.String()

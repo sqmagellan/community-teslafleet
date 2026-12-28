@@ -5,7 +5,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/LasseLegarth/community-teslafleet/internal/teslaoauth"
 )
 
 // relayTo builds a relay pointed at a proxy that records the command name it is
@@ -24,7 +25,7 @@ func relayTo(t *testing.T) (*Relay, func() string) {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	r := &Relay{
-		tm:        &tokenManager{access: "tok", expiry: time.Now().Add(time.Hour), log: testLogger(), client: http.DefaultClient},
+		tm:        teslaoauth.NewStaticTokenManagerForTest("tok", testLogger()),
 		proxy:     srv.URL,
 		client:    http.DefaultClient,
 		apiClient: http.DefaultClient,

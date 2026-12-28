@@ -5,7 +5,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/LasseLegarth/community-teslafleet/internal/teslaoauth"
 )
 
 // The lock handler used to read "anything that isn't LOCK" as unlock. A
@@ -42,7 +43,7 @@ func TestHandleLock_RejectsUnrecognizedPayloads(t *testing.T) {
 			defer srv.Close()
 
 			r := &Relay{
-				tm:        &tokenManager{access: "tok", expiry: time.Now().Add(time.Hour), log: testLogger(), client: http.DefaultClient},
+				tm:        teslaoauth.NewStaticTokenManagerForTest("tok", testLogger()),
 				proxy:     srv.URL,
 				client:    http.DefaultClient,
 				apiClient: http.DefaultClient,

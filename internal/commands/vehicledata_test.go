@@ -5,12 +5,13 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/LasseLegarth/community-teslafleet/internal/teslaoauth"
 )
 
 func testRelay(fleetURL string) *Relay {
 	return &Relay{
-		tm:        &tokenManager{access: "tok", expiry: time.Now().Add(time.Hour), log: testLogger(), client: http.DefaultClient},
+		tm:        teslaoauth.NewStaticTokenManagerForTest("tok", testLogger()),
 		client:    http.DefaultClient,
 		apiClient: http.DefaultClient,
 		fleetAPI:  fleetURL,

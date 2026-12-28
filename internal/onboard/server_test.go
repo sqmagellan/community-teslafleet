@@ -105,3 +105,45 @@ func TestServer_BasicAuth(t *testing.T) {
 		t.Errorf("auth GET = %d, want 200", rr.Code)
 	}
 }
+
+func TestSaveDomainRejectsPort(t *testing.T) {
+	s, _ := newTestServer(t)
+	rr := httptest.NewRecorder()
+	req := loopbackReq(http.MethodPost, "/domain", strings.NewReader("domain=example.com:8443"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	s.Handler().ServeHTTP(rr, req)
+	if !strings.Contains(rr.Body.String(), "no https://, port, or path") {
+		t.Fatalf("expected domain validation message, got: %s", rr.Body.String())
+	}
+}
+
+func TestFailedEnrollmentWriteLeavesSettingsIntact(t *testing.T) {
+	s, dir := newTestServer(t)
+	// A file cannot replace this directory.
+	s.opts.EnrollFile = filepath.Join(dir, "enroll-dir")
+	if err := os.Mkdir(s.opts.EnrollFile, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rr := httptest.NewRecorder()
+	req := loopbackReq(http.MethodPost, "/enrollment", strings.NewReader("profile=live&port=8443&hostname=telemetry.example.com"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	s.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "Could not write "+s.opts.EnrollFile) {
+		t.Fatalf("expected enrollment write error, got HTTP %d: %s", rr.Code, rr.Body.String())
+	}
+	check := func(where string, server *Server) {
+		t.Helper()
+		server.store.mu.Lock()
+		defer server.store.mu.Unlock()
+		st := server.store.st
+		if st.Profile != "" || st.Port != 0 || st.Hostname != "" {
+			t.Errorf("%s after failed write: profile=%q port=%d hostname=%q", where, st.Profile, st.Port, st.Hostname)
+		}
+	}
+	check("in memory", s)
+	reloaded, err := NewServer(Options{DataDir: dir}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("after restart", reloaded)
+}

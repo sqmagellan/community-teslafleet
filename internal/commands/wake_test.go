@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/LasseLegarth/community-teslafleet/internal/store"
+	"github.com/LasseLegarth/community-teslafleet/internal/teslaoauth"
 )
 
 const asleepBody = `{"response":null,"error":"vehicle unavailable: vehicle is offline or asleep","error_description":""}`
@@ -88,7 +89,7 @@ func newSleepyCar(t *testing.T) *sleepyCar {
 	t.Cleanup(srv.Close)
 	log := slog.New(slog.NewTextHandler(c.log, nil))
 	c.relay = &Relay{
-		tm:        &tokenManager{access: "tok", expiry: time.Now().Add(time.Hour), log: log, client: http.DefaultClient},
+		tm:        teslaoauth.NewStaticTokenManagerForTest("tok", log),
 		proxy:     srv.URL,
 		client:    http.DefaultClient,
 		apiClient: http.DefaultClient,
